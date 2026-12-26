@@ -18,7 +18,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 ADMIN_ID = 7388518036  # ЗАМЕНИ НА СВОЙ ID
 
-BANNER_URL = "https://raw.githubusercontent.com/worker1801/ocr_bot/main/photo_2026-12-26_21-07-50.jpg"
+BANNER_URL = "AgACAgIAAxkBAAEmCFhrMAhtzR-vGtCuEbXtMWdaUjiH5AACjChrG2P8gEkOctUn90o5cAEAAwIAA3MAAz0E"
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
