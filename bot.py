@@ -16,8 +16,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 OCR_SPACE_API_KEY = os.getenv("OCR_SPACE_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-# ===== ТВОЙ USER_ID ДЛЯ /stats =====
-ADMIN_ID = 7388518036  # ЗАМЕНИ НА СВОЙ ID (узнать через @userinfobot)
+ADMIN_ID = 7388518036  # ЗАМЕНИ НА СВОЙ ID
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -98,6 +97,14 @@ def check_cooldown(user_id: int):
     return True, 0
 
 
+# ===== ОПОВЕЩЕНИЕ АДМИНУ =====
+async def notify_admin(text: str):
+    try:
+        await bot.send_message(ADMIN_ID, f"⚠️ {text}")
+    except Exception as e:
+        print(f"Не удалось отправить уведомление: {e}")
+
+
 # ===== OCR =====
 def compress_image(image_bytes: bytes, max_size: int = 950_000) -> bytes:
     if len(image_bytes) <= max_size:
@@ -127,14 +134,18 @@ async def recognize_handwriting(image_bytes: bytes) -> str:
     async with aiohttp.ClientSession() as session:
         async with session.post(OCR_SPACE_URL, data=form, headers=headers) as resp:
             if resp.status == 429:
+                await notify_admin("OCR.space: лимит запросов исчерпан (429)")
                 raise Exception("Лимит OCR исчерпан, попробуй позже")
             if resp.status != 200:
                 error_text = await resp.text()
+                await notify_admin(f"OCR.space error {resp.status}: {error_text[:300]}")
                 raise Exception(f"OCR.space error {resp.status}: {error_text}")
             data = await resp.json()
 
     if data.get("IsErroredOnProcessing"):
-        raise Exception(f"OCR.space: {data.get('ErrorMessage')}")
+        err = data.get("ErrorMessage")
+        await notify_admin(f"OCR.space: {err}")
+        raise Exception(f"OCR.space: {err}")
 
     parsed = data.get("ParsedResults", [])
     if not parsed:
@@ -142,7 +153,33 @@ async def recognize_handwriting(image_bytes: bytes) -> str:
     return parsed[0].get("ParsedText", "").strip()
 
 
-# ===== GEMINI: КРАТКИЙ КОНСПЕКТ =====
+# ===== GEMINI =====
+async def ask_gemini(prompt: str, temperature: float = 0.3) -> str:
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": temperature},
+    }
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(
+            f"{GEMINI_URL}?key={GEMINI_API_KEY}", json=payload
+        ) as resp:
+            if resp.status == 429:
+                await notify_admin("Gemini: лимит запросов исчерпан (429)")
+                raise Exception("Лимит Gemini исчерпан, попробуй позже")
+            if resp.status != 200:
+                error_text = await resp.text()
+                await notify_admin(f"Gemini error {resp.status}: {error_text[:300]}")
+                raise Exception(f"Gemini error {resp.status}: {error_text}")
+            data = await resp.json()
+
+    try:
+        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except (KeyError, IndexError):
+        await notify_admin("Gemini вернул пустой ответ")
+        return ""
+
+
 async def summarize_text(text: str) -> str:
     prompt = (
         "Сделай краткий конспект этого текста на русском языке. "
@@ -153,7 +190,6 @@ async def summarize_text(text: str) -> str:
     return await ask_gemini(prompt, temperature=0.3)
 
 
-# ===== GEMINI: ТЕСТ =====
 async def generate_quiz(text: str, num_questions: int = 5) -> list:
     prompt = (
         f"Составь тест из {num_questions} вопросов по этому тексту на русском языке. "
@@ -177,29 +213,6 @@ async def generate_quiz(text: str, num_questions: int = 5) -> list:
     if not questions:
         raise Exception("Gemini не вернул вопросы")
     return questions
-
-
-async def ask_gemini(prompt: str, temperature: float = 0.3) -> str:
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": temperature},
-    }
-
-    async with aiohttp.ClientSession() as session:
-        async with session.post(
-            f"{GEMINI_URL}?key={GEMINI_API_KEY}", json=payload
-        ) as resp:
-            if resp.status == 429:
-                raise Exception("Лимит Gemini исчерпан, попробуй позже")
-            if resp.status != 200:
-                error_text = await resp.text()
-                raise Exception(f"Gemini error {resp.status}: {error_text}")
-            data = await resp.json()
-
-    try:
-        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
-    except (KeyError, IndexError):
-        return ""
 
 
 # ===== КНОПКИ =====
@@ -249,7 +262,19 @@ def quiz_keyboard(options: list, question_idx: int):
                 callback_data=f"quiz_{question_idx}_{i}",
             )
         ])
+    rows.append([
+        InlineKeyboardButton(text="🔁 Пересоздать тест", callback_data="remake_quiz"),
+    ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def quiz_finish_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🔁 Пересоздать тест", callback_data="remake_quiz"),
+            InlineKeyboardButton(text="📸 Распознать ещё", callback_data="again"),
+        ],
+    ])
 
 
 # ===== ОТПРАВКА ТЕКСТА =====
@@ -447,6 +472,31 @@ async def cb_make_quiz(callback: types.CallbackQuery):
         await callback.message.answer(f"Не удалось составить тест: {e}")
 
 
+@dp.callback_query(F.data == "remake_quiz")
+async def cb_remake_quiz(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    text = last_text.get(user_id)
+
+    if not text:
+        await callback.message.answer("Нет текста для теста. Пришли фото конспекта.")
+        await callback.answer()
+        return
+
+    await callback.message.answer("🔁 Создаю новый тест...")
+    await callback.answer()
+
+    try:
+        questions = await generate_quiz(text, num_questions=5)
+        quiz_state[user_id] = {
+            "questions": questions,
+            "index": 0,
+            "correct": 0,
+        }
+        await send_question(callback.message, user_id)
+    except Exception as e:
+        await callback.message.answer(f"Не удалось составить тест: {e}")
+
+
 async def send_question(message: types.Message, user_id: int):
     state = quiz_state.get(user_id)
     if not state:
@@ -499,7 +549,8 @@ async def cb_quiz_answer(callback: types.CallbackQuery):
         correct = state["correct"]
         await callback.message.answer(
             f"🏁 Тест завершён!\n\n"
-            f"Правильных ответов: {correct} из {total}"
+            f"Правильных ответов: {correct} из {total}",
+            reply_markup=quiz_finish_keyboard(),
         )
         quiz_state.pop(user_id, None)
     else:
