@@ -16,9 +16,10 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 OCR_SPACE_API_KEY = os.getenv("OCR_SPACE_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-ADMIN_ID = 7388518036  # ЗАМЕНИ НА СВОЙ ID
+ADMIN_ID = 7388518036  # твой ID
 
-BANNER_URL = "AgACAgIAAxkBAAEmCFhrMAhtzR-vGtCuEbXtMWdaUjiH5AACjChrG2P8gEkOctUn90o5cAEAAwIAA3MAAz0E"
+# Временный file_id — потом замени на полученный из логов
+BANNER_URL = "AgACAgIAAxkBAAEmCfhrMAhtzR-vGtCuEbXtMWdaUjiH5AACjChrG2P8gEkOctUn90o5cAEAAwIAA3MAAz0E"
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -314,7 +315,8 @@ async def start(message: types.Message):
             parse_mode="HTML",
             reply_markup=start_keyboard(),
         )
-    except Exception:
+    except Exception as e:
+        print(f"Ошибка отправки баннера: {e}")
         await message.answer(
             "👋 <b>Привет! Я Писарь.</b>\n\n"
             "Выбери режим и пришли фото:",
@@ -384,7 +386,7 @@ async def cb_about(callback: types.CallbackQuery):
     await callback.message.answer(
         "Бот для распознавания рукописных конспектов.\n"
         "Сделал первокурсник для студентов. Бесплатно.\n\n"
-        "Связь: @exchanggw"
+        "Связь: @твой_телеграм_ник"
     )
     await callback.answer()
 
@@ -577,6 +579,9 @@ async def cb_quiz_answer(callback: types.CallbackQuery):
 # ===== ФОТО =====
 @dp.message(F.photo)
 async def handle_photo(message: types.Message):
+    # Временный вывод file_id в лог Render
+    print(f"FILE_ID: {message.photo[-1].file_id}")
+
     user_id = message.from_user.id
 
     ok, wait = check_cooldown(user_id)
