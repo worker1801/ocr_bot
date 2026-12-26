@@ -11,25 +11,31 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 load_dotenv()
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-OCR_SPACE_API_KEY = os.getenv("OCR_SPACE_API_KEY")
+BOT_TOKEN = os.getenv("9182467419:AAGSbTmPXxCyAEhCX38Ztn_lLSMGydZYoIg")
+OCR_SPACE_API_KEY = os.getenv("K8854286493534288957")
+GEMINI_API_KEY = os.getenv("AQ.Ab8RN6KfbZaHCtM6yUThLfEHX9t8ZZ8oVB_UVDvmxgsKEkqmqA")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
 OCR_SPACE_URL = "https://api.ocr.space/parse/image"
+GEMINI_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/"
+    "models/gemini-2.5-flash:generateContent"
+)
 
 # ===== ЛИМИТЫ =====
-DAILY_LIMIT = 10
-# {user_id: {"date": date, "count": int}}
+DAILY_LIMIT = 7
 user_limits = {}
-
-# Анти-спам: не чаще 1 запроса в 20 секунд
 LAST_REQUEST = {}
 COOLDOWN_SECONDS = 20
 
+# ===== РЕЖИМЫ =====
+# user_id -> "ocr" | "summary"
+user_mode = {}
 
-def check_limit(user_id: int) -> tuple[bool, int]:
+
+def check_limit(user_id: int):
     today = date.today()
     data = user_limits.get(user_id)
     if not data or data["date"] != today:
@@ -48,8 +54,7 @@ def increment_limit(user_id: int):
         data["count"] += 1
 
 
-def check_cooldown(user_id: int) -> tuple[bool, int]:
-    """Возвращает (можно_ли_слать, сколько_секунд_ждать)"""
+def check_cooldown(user_id: int):
     now = datetime.now()
     last = LAST_REQUEST.get(user_id)
     if last:
@@ -60,7 +65,7 @@ def check_cooldown(user_id: int) -> tuple[bool, int]:
     return True, 0
 
 
-# ===== ОБРАБОТКА ФОТО =====
+# ===== OCR =====
 def compress_image(image_bytes: bytes, max_size: int = 950_000) -> bytes:
     if len(image_bytes) <= max_size:
         return image_bytes
@@ -89,7 +94,7 @@ async def recognize_handwriting(image_bytes: bytes) -> str:
     async with aiohttp.ClientSession() as session:
         async with session.post(OCR_SPACE_URL, data=form, headers=headers) as resp:
             if resp.status == 429:
-                raise Exception("Лимит запросов исчерпан, попробуй позже")
+                raise Exception("Лимит OCR исчерпан, попробуй позже")
             if resp.status != 200:
                 error_text = await resp.text()
                 raise Exception(f"OCR.space error {resp.status}: {error_text}")
@@ -104,35 +109,89 @@ async def recognize_handwriting(image_bytes: bytes) -> str:
     return parsed[0].get("ParsedText", "").strip()
 
 
-# ===== КОМАНДЫ =====
-@dp.message(Command("start"))
-async def start(message: types.Message):
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+# ===== КРАТКИЙ КОНСПЕКТ (Gemini) =====
+async def summarize_text(text: str) -> str:
+    prompt = (
+        "Сделай краткий конспект этого текста на русском языке. "
+        "Выдели главные мысли, определения и формулы. "
+        "Пиши тезисно, без воды. Не добавляй ничего от себя.\n\n"
+        f"Текст:\n{text}"
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.3},
+    }
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(
+            f"{GEMINI_URL}?key={GEMINI_API_KEY}", json=payload
+        ) as resp:
+            if resp.status == 429:
+                raise Exception("Лимит Gemini исчерпан, попробуй позже")
+            if resp.status != 200:
+                error_text = await resp.text()
+                raise Exception(f"Gemini error {resp.status}: {error_text}")
+            data = await resp.json()
+
+    try:
+        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except (KeyError, IndexError):
+        return "Не удалось сделать краткий конспект"
+
+
+# ===== КНОПКИ =====
+def start_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="📸 Как пользоваться", callback_data="howto"),
+            InlineKeyboardButton(text="📸 Распознать текст", callback_data="mode_ocr"),
+            InlineKeyboardButton(text="📝 Краткий конспект", callback_data="mode_summary"),
+        ],
+        [
+            InlineKeyboardButton(text="📖 Как пользоваться", callback_data="howto"),
             InlineKeyboardButton(text="❓ Помощь", callback_data="help"),
         ],
         [
             InlineKeyboardButton(text="ℹ️ О боте", callback_data="about"),
         ],
     ])
+
+
+# ===== КОМАНДЫ =====
+@dp.message(Command("start"))
+async def start(message: types.Message):
+    user_mode[message.from_user.id] = "ocr"
     await message.answer(
-        "Привет! Я распознаю рукописный текст с фото конспектов.\n\n"
-        "Просто отправь фото — и я верну текст. Нажми на кнопку ниже, если нужна подсказка. Временный нюанс: бот может отвечать на ваше первое сообщение около 20 секунд.",
-        reply_markup=keyboard,
+        "Привет! Выбери режим:\n\n"
+        "📸 Распознать текст — пришлёт обычный текст с фото\n"
+        "📝 Краткий конспект — распознает и сделает краткую выжимку\n\n"
+        "Потом просто пришли фото.",
+        reply_markup=start_keyboard(),
     )
+
+
+@dp.callback_query(F.data == "mode_ocr")
+async def cb_mode_ocr(callback: types.CallbackQuery):
+    user_mode[callback.from_user.id] = "ocr"
+    await callback.message.answer("Режим: 📸 Распознать текст. Пришли фото.")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "mode_summary")
+async def cb_mode_summary(callback: types.CallbackQuery):
+    user_mode[callback.from_user.id] = "summary"
+    await callback.message.answer("Режим: 📝 Краткий конспект. Пришли фото.")
+    await callback.answer()
 
 
 @dp.callback_query(F.data == "howto")
 async def cb_howto(callback: types.CallbackQuery):
     await callback.message.answer(
         "Как пользоваться:\n"
-        "1. Сфоткай конспект (чётко, при хорошем свете)\n"
-        "2. Пришли фото боту\n"
-        "3. Подожди 5–15 секунд\n"
-        "4. Получи распознанный текст\n\n"
-        "Чем чётче фото и разборчивее почерк — тем лучше результат.\n"
-        "Лимит: 10 фото в день."
+        "1. Выбери режим (📸 или 📝)\n"
+        "2. Сфоткай конспект\n"
+        "3. Пришли фото\n"
+        "4. Подожди 5–15 секунд\n\n"
+        "Лимит: 7 фото в день."
     )
     await callback.answer()
 
@@ -140,11 +199,11 @@ async def cb_howto(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "help")
 async def cb_help(callback: types.CallbackQuery):
     await callback.message.answer(
-        "Если текст не распознался или распознался плохо:\n"
-        "• Сделай фото ещё раз при ярком свете\n"
-        "• Держи камеру ровно, без наклона\n"
-        "• Старайся, чтобы буквы были крупными\n\n"
-        "Лимит: 7 фото в день на пользователя.\n"
+        "Если текст распознался плохо:\n"
+        "• Сделай фото при ярком свете\n"
+        "• Держи камеру ровно\n"
+        "• Буквы должны быть крупными\n\n"
+        "Лимит: 7 фото в день.\n"
         "Если бот пишет «лимит исчерпан» — попробуй завтра."
     )
     await callback.answer()
@@ -165,42 +224,50 @@ async def cb_about(callback: types.CallbackQuery):
 async def handle_photo(message: types.Message):
     user_id = message.from_user.id
 
-    # Проверка анти-спама
     ok, wait = check_cooldown(user_id)
     if not ok:
         await message.answer(f"⏳ Слишком часто. Подожди {wait} сек.")
         return
 
-    # Проверка дневного лимита
     allowed, remaining = check_limit(user_id)
     if not allowed:
         await message.answer(
-            "🚫 Ты исчерпал лимит на сегодня (10 фото).\n"
+            "🚫 Ты исчерпал лимит на сегодня (7 фото).\n"
             "Попробуй завтра — лимит обновится в полночь."
         )
         return
 
+    mode = user_mode.get(user_id, "ocr")
     photo = message.photo[-1]
-    await message.answer(f"Распознаю, подожди... (осталось сегодня: {remaining - 1})")
+
+    if mode == "summary":
+        await message.answer(f"Распознаю и делаю краткий конспект... (осталось: {remaining - 1})")
+    else:
+        await message.answer(f"Распознаю, подожди... (осталось сегодня: {remaining - 1})")
 
     try:
         file_bytes = await bot.download(photo)
-        image_bytes = file_bytes.read()
-        image_bytes = compress_image(image_bytes)
+        image_bytes = compress_image(file_bytes.read())
         text = await recognize_handwriting(image_bytes)
 
         if not text:
             await message.answer("Текст не распознан. Попробуй более чёткое фото.")
             return
 
-        if len(text) > 4000:
-            text = text[:4000] + "\n\n... (текст обрезан)"
+        if mode == "summary":
+            summary = await summarize_text(text)
+            if len(summary) > 4000:
+                summary = summary[:4000] + "\n\n... (обрезано)"
+            await message.answer(f"📝 Краткий конспект:\n\n{summary}")
+        else:
+            if len(text) > 4000:
+                text = text[:4000] + "\n\n... (текст обрезан)"
+            await message.answer(f"Распознанный текст:\n\n{text}")
 
-        await message.answer(f"Распознанный текст:\n\n{text}")
         increment_limit(user_id)
 
     except Exception as e:
-        await message.answer(f"Ошибка распознавания: {e}")
+        await message.answer(f"Ошибка: {e}")
 
 
 # ===== ОСТАЛЬНЫЕ СООБЩЕНИЯ =====
@@ -208,26 +275,29 @@ async def handle_photo(message: types.Message):
 async def unknown_message(message: types.Message):
     await message.answer(
         "Я понимаю только фото 📸\n"
-        "Пришли фото конспекта — и я распознаю текст."
+        "Выбери режим через /start и пришли фото."
     )
 
 
+# ===== ВЕБ-СЕРВЕР ДЛЯ RENDER =====
 from aiohttp import web
+
 
 async def start_web_server():
     async def health(request):
         return web.Response(text="Bot is running")
-    
+
     app = web.Application()
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
-    
+
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.getenv("PORT", 10000))
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
     print(f"Web server started on port {port}")
+
 
 async def main():
     await start_web_server()
