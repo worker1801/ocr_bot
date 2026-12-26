@@ -16,7 +16,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 OCR_SPACE_API_KEY = os.getenv("OCR_SPACE_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-ADMIN_ID = 7388518036  # твой ID
+ADMIN_ID = 7388518036
 
 BANNER_URL = "AgACAgIAAxkBAAOPazAKkHCTiAqnG2q37gnMF3QrkU0AAowoaxtj_IBJiSRTCoXyXscBAAMCAAN5AAM9BA"
 
@@ -448,11 +448,12 @@ async def cb_make_summary(callback: types.CallbackQuery):
         await callback.answer()
         return
 
-    await callback.message.answer("Делаю краткий конспект...")
+    progress = await callback.message.answer("⏳ Делаю краткий конспект...")
     await callback.answer()
 
     try:
         summary = await summarize_text(text)
+        await progress.delete()
         last_result[user_id] = summary
         await send_text_result(
             callback.message,
@@ -461,7 +462,7 @@ async def cb_make_summary(callback: types.CallbackQuery):
             with_summary_button=False,
         )
     except Exception as e:
-        await callback.message.answer(f"Ошибка: {e}")
+        await progress.edit_text(f"❌ Ошибка: {e}")
 
 
 # ===== ТЕСТ =====
@@ -475,11 +476,12 @@ async def cb_make_quiz(callback: types.CallbackQuery):
         await callback.answer()
         return
 
-    await callback.message.answer("🧠 Составляю тест по конспекту...")
+    progress = await callback.message.answer("⏳ Составляю тест по конспекту...")
     await callback.answer()
 
     try:
         questions = await generate_quiz(text, num_questions=5)
+        await progress.delete()
         quiz_state[user_id] = {
             "questions": questions,
             "index": 0,
@@ -487,7 +489,7 @@ async def cb_make_quiz(callback: types.CallbackQuery):
         }
         await send_question(callback.message, user_id)
     except Exception as e:
-        await callback.message.answer(f"Не удалось составить тест: {e}")
+        await progress.edit_text(f"❌ Не удалось составить тест: {e}")
 
 
 @dp.callback_query(F.data == "remake_quiz")
@@ -500,11 +502,12 @@ async def cb_remake_quiz(callback: types.CallbackQuery):
         await callback.answer()
         return
 
-    await callback.message.answer("🔁 Создаю новый тест...")
+    progress = await callback.message.answer("⏳ Создаю новый тест...")
     await callback.answer()
 
     try:
         questions = await generate_quiz(text, num_questions=5)
+        await progress.delete()
         quiz_state[user_id] = {
             "questions": questions,
             "index": 0,
@@ -512,7 +515,7 @@ async def cb_remake_quiz(callback: types.CallbackQuery):
         }
         await send_question(callback.message, user_id)
     except Exception as e:
-        await callback.message.answer(f"Не удалось составить тест: {e}")
+        await progress.edit_text(f"❌ Не удалось составить тест: {e}")
 
 
 async def send_question(message: types.Message, user_id: int):
@@ -596,18 +599,19 @@ async def handle_photo(message: types.Message):
     mode = user_mode.get(user_id, "ocr")
     photo = message.photo[-1]
 
-    if mode == "summary":
-        await message.answer(f"Распознаю и делаю краткий конспект... (осталось: {remaining - 1})")
-    else:
-        await message.answer(f"Распознаю, подожди... (осталось сегодня: {remaining - 1})")
+    progress = await message.answer(
+        f"⏳ Скачиваю фото... (осталось: {remaining - 1})"
+    )
 
     try:
         file_bytes = await bot.download(photo)
+        await progress.edit_text("🔍 Распознаю текст...")
+
         image_bytes = compress_image(file_bytes.read())
         text = await recognize_handwriting(image_bytes)
 
         if not text:
-            await message.answer("Текст не распознан. Попробуй более чёткое фото.")
+            await progress.edit_text("❌ Текст не распознан. Попробуй более чёткое фото.")
             return
 
         last_text[user_id] = text
@@ -615,7 +619,9 @@ async def handle_photo(message: types.Message):
         add_stats(user_id)
 
         if mode == "summary":
+            await progress.edit_text("📝 Делаю краткий конспект...")
             summary = await summarize_text(text)
+            await progress.delete()
             last_result[user_id] = summary
             await send_text_result(
                 message,
@@ -624,6 +630,7 @@ async def handle_photo(message: types.Message):
                 with_summary_button=False,
             )
         else:
+            await progress.delete()
             await send_text_result(
                 message,
                 text,
@@ -634,7 +641,10 @@ async def handle_photo(message: types.Message):
         increment_limit(user_id)
 
     except Exception as e:
-        await message.answer(f"Ошибка: {e}")
+        try:
+            await progress.edit_text(f"❌ Ошибка: {e}")
+        except Exception:
+            await message.answer(f"Ошибка: {e}")
 
 
 # ===== ОСТАЛЬНЫЕ СООБЩЕНИЯ =====
