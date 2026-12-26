@@ -18,7 +18,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 ADMIN_ID = 7388518036  # твой ID
 
-# Временный file_id — потом замени на полученный из логов
+# Пока старый — заменим после получения нового
 BANNER_URL = "AgACAgIAAxkBAAEmCfhrMAhtzR-vGtCuEbXtMWdaUjiH5AACjChrG2P8gEkOctUn90o5cAEAAwIAA3MAAz0E"
 
 bot = Bot(token=BOT_TOKEN)
@@ -579,8 +579,14 @@ async def cb_quiz_answer(callback: types.CallbackQuery):
 # ===== ФОТО =====
 @dp.message(F.photo)
 async def handle_photo(message: types.Message):
-    # Временный вывод file_id в лог Render
-    print(f"FILE_ID: {message.photo[-1].file_id}")
+    # Отправляем file_id тебе в личку (вместо print)
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"FILE_ID: {message.photo[-1].file_id}"
+        )
+    except Exception:
+        pass
 
     user_id = message.from_user.id
 
