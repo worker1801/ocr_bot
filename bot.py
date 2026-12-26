@@ -1,5 +1,6 @@
 import os
 import io
+import json
 import asyncio
 import aiohttp
 from datetime import date, datetime
@@ -16,7 +17,7 @@ OCR_SPACE_API_KEY = os.getenv("OCR_SPACE_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 # ===== ТВОЙ USER_ID ДЛЯ /stats =====
-ADMIN_ID = 123456789  # ЗАМЕНИ НА СВОЙ ID
+ADMIN_ID = 7388518036  # ЗАМЕНИ НА СВОЙ ID (узнать через @userinfobot)
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -36,7 +37,10 @@ COOLDOWN_SECONDS = 20
 # ===== РЕЖИМЫ И ПОСЛЕДНИЙ ТЕКСТ =====
 user_mode = {}
 last_text = {}
-last_result = {}  # последний отправленный результат (текст или конспект)
+last_result = {}
+
+# ===== ТЕСТЫ =====
+quiz_state = {}
 
 # ===== СТАТИСТИКА =====
 stats = {
@@ -94,7 +98,7 @@ def check_cooldown(user_id: int):
     return True, 0
 
 
-# ===== OCR ФОТО =====
+# ===== OCR =====
 def compress_image(image_bytes: bytes, max_size: int = 950_000) -> bytes:
     if len(image_bytes) <= max_size:
         return image_bytes
@@ -138,7 +142,7 @@ async def recognize_handwriting(image_bytes: bytes) -> str:
     return parsed[0].get("ParsedText", "").strip()
 
 
-# ===== КРАТКИЙ КОНСПЕКТ (Gemini) =====
+# ===== GEMINI: КРАТКИЙ КОНСПЕКТ =====
 async def summarize_text(text: str) -> str:
     prompt = (
         "Сделай краткий конспект этого текста на русском языке. "
@@ -146,9 +150,39 @@ async def summarize_text(text: str) -> str:
         "Пиши тезисно, без воды. Не добавляй ничего от себя.\n\n"
         f"Текст:\n{text}"
     )
+    return await ask_gemini(prompt, temperature=0.3)
+
+
+# ===== GEMINI: ТЕСТ =====
+async def generate_quiz(text: str, num_questions: int = 5) -> list:
+    prompt = (
+        f"Составь тест из {num_questions} вопросов по этому тексту на русском языке. "
+        "К каждому вопросу дай 4 варианта ответа, ровно один правильный. "
+        "Вопросы должны проверять понимание ключевых мыслей и фактов.\n\n"
+        "Ответь СТРОГО в формате JSON, без пояснений и без markdown:\n"
+        '{"questions": [{"question": "текст вопроса", '
+        '"options": ["A", "B", "C", "D"], "correct": 0}]}\n\n'
+        "где correct — индекс правильного варианта (0, 1, 2 или 3).\n\n"
+        f"Текст:\n{text}"
+    )
+    raw = await ask_gemini(prompt, temperature=0.5)
+
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start == -1 or end == -1:
+        raise Exception("Gemini вернул не JSON")
+
+    data = json.loads(raw[start:end + 1])
+    questions = data.get("questions", [])
+    if not questions:
+        raise Exception("Gemini не вернул вопросы")
+    return questions
+
+
+async def ask_gemini(prompt: str, temperature: float = 0.3) -> str:
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.3},
+        "generationConfig": {"temperature": temperature},
     }
 
     async with aiohttp.ClientSession() as session:
@@ -165,7 +199,7 @@ async def summarize_text(text: str) -> str:
     try:
         return data["candidates"][0]["content"]["parts"][0]["text"].strip()
     except (KeyError, IndexError):
-        return "Не удалось сделать краткий конспект"
+        return ""
 
 
 # ===== КНОПКИ =====
@@ -192,6 +226,9 @@ def after_result_keyboard(with_summary_button: bool):
             InlineKeyboardButton(text="📝 Сделать краткий конспект", callback_data="make_summary"),
         ])
     rows.append([
+        InlineKeyboardButton(text="🧠 Составить тест", callback_data="make_quiz"),
+    ])
+    rows.append([
         InlineKeyboardButton(text="📋 Скопировать", callback_data="copy_text"),
         InlineKeyboardButton(text="📄 Скачать .txt", callback_data="download_txt"),
     ])
@@ -199,6 +236,19 @@ def after_result_keyboard(with_summary_button: bool):
         InlineKeyboardButton(text="📸 Распознать ещё", callback_data="again"),
         InlineKeyboardButton(text="❓ Помощь", callback_data="help"),
     ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def quiz_keyboard(options: list, question_idx: int):
+    rows = []
+    for i, option in enumerate(options):
+        short = option[:30] + ("…" if len(option) > 30 else "")
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{i + 1}. {short}",
+                callback_data=f"quiz_{question_idx}_{i}",
+            )
+        ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -268,7 +318,7 @@ async def cb_howto(callback: types.CallbackQuery):
         "2. Сфоткай конспект\n"
         "3. Пришли фото\n"
         "4. Подожди 5–15 секунд\n\n"
-        "Под ответом есть кнопки: скопировать, скачать .txt, сделать краткий конспект.\n"
+        "Под ответом есть кнопки: краткий конспект, тест, скопировать, скачать .txt.\n"
         "Лимит: 7 фото в день."
     )
     await callback.answer()
@@ -291,7 +341,7 @@ async def cb_help(callback: types.CallbackQuery):
 async def cb_about(callback: types.CallbackQuery):
     await callback.message.answer(
         "Бот для распознавания рукописных конспектов.\n"
-        "Сделан первокурсником для студентов. Бесплатно.\n\n"
+        "Сделал первокурсник для студентов. Бесплатно.\n\n"
         "Связь: @exchanggw"
     )
     await callback.answer()
@@ -369,6 +419,91 @@ async def cb_make_summary(callback: types.CallbackQuery):
         )
     except Exception as e:
         await callback.message.answer(f"Ошибка: {e}")
+
+
+# ===== ТЕСТ =====
+@dp.callback_query(F.data == "make_quiz")
+async def cb_make_quiz(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    text = last_text.get(user_id)
+
+    if not text:
+        await callback.message.answer("Нет последнего текста. Пришли фото конспекта.")
+        await callback.answer()
+        return
+
+    await callback.message.answer("🧠 Составляю тест по конспекту...")
+    await callback.answer()
+
+    try:
+        questions = await generate_quiz(text, num_questions=5)
+        quiz_state[user_id] = {
+            "questions": questions,
+            "index": 0,
+            "correct": 0,
+        }
+        await send_question(callback.message, user_id)
+    except Exception as e:
+        await callback.message.answer(f"Не удалось составить тест: {e}")
+
+
+async def send_question(message: types.Message, user_id: int):
+    state = quiz_state.get(user_id)
+    if not state:
+        return
+    idx = state["index"]
+    if idx >= len(state["questions"]):
+        return
+    q = state["questions"][idx]
+    await message.answer(
+        f"Вопрос {idx + 1} из {len(state['questions'])}:\n\n{q['question']}",
+        reply_markup=quiz_keyboard(q["options"], idx),
+    )
+
+
+@dp.callback_query(F.data.startswith("quiz_"))
+async def cb_quiz_answer(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    state = quiz_state.get(user_id)
+    if not state:
+        await callback.answer("Тест уже неактивен. Нажми «Составить тест» заново.")
+        return
+
+    try:
+        _, idx_str, ans_str = callback.data.split("_")
+        idx = int(idx_str)
+        ans = int(ans_str)
+    except (ValueError, IndexError):
+        await callback.answer()
+        return
+
+    if idx != state["index"]:
+        await callback.answer("Это вопрос из прошлого. Ответь на текущий.")
+        return
+
+    q = state["questions"][idx]
+    correct_idx = q["correct"]
+    if ans == correct_idx:
+        state["correct"] += 1
+        feedback = "✅ Верно!"
+    else:
+        feedback = f"❌ Неверно. Правильный ответ: {q['options'][correct_idx]}"
+
+    await callback.message.answer(feedback)
+    await callback.answer()
+
+    state["index"] += 1
+
+    if state["index"] >= len(state["questions"]):
+        total = len(state["questions"])
+        correct = state["correct"]
+        await callback.message.answer(
+            f"🏁 Тест завершён!\n\n"
+            f"Правильных ответов: {correct} из {total}"
+        )
+        quiz_state.pop(user_id, None)
+    else:
+        await send_question(callback.message, user_id)
 
 
 # ===== ФОТО =====
