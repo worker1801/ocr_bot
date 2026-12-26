@@ -18,6 +18,8 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 ADMIN_ID = 7388518036  # ЗАМЕНИ НА СВОЙ ID
 
+BANNER_URL = "https://raw.githubusercontent.com/worker1801/ocr_bot/main/photo_2026-12-26_21-07-50.jpg"
+
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
@@ -297,13 +299,28 @@ async def send_text_result(message: types.Message, text: str, prefix: str, with_
 @dp.message(Command("start"))
 async def start(message: types.Message):
     user_mode[message.from_user.id] = "ocr"
-    await message.answer(
-        "Привет! Выбери режим:\n\n"
-        "📸 Распознать текст — пришлёт обычный текст с фото\n"
-        "📝 Краткий конспект — распознает и сделает краткую выжимку\n\n"
-        "Потом просто пришли фото.",
-        reply_markup=start_keyboard(),
-    )
+    try:
+        await message.answer_photo(
+            photo=BANNER_URL,
+            caption=(
+                "👋 <b>Привет! Я Писарь.</b>\n\n"
+                "Я умею:\n"
+                "📸 Распознавать рукописный текст с фото\n"
+                "📝 Делать краткий конспект\n"
+                "🧠 Составлять тесты для самопроверки\n\n"
+                "━━━━━━━━━━━━━━━━\n"
+                "Выбери режим и пришли фото:"
+            ),
+            parse_mode="HTML",
+            reply_markup=start_keyboard(),
+        )
+    except Exception:
+        await message.answer(
+            "👋 <b>Привет! Я Писарь.</b>\n\n"
+            "Выбери режим и пришли фото:",
+            parse_mode="HTML",
+            reply_markup=start_keyboard(),
+        )
 
 
 @dp.message(Command("stats"))
