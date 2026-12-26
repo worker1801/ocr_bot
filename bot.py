@@ -7,13 +7,16 @@ from PIL import Image
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BufferedInputFile
 
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 OCR_SPACE_API_KEY = os.getenv("OCR_SPACE_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+# ===== ТВОЙ USER_ID ДЛЯ /stats =====
+ADMIN_ID = 7388518036  # ЗАМЕНИ НА СВОЙ ID (узнать через @userinfobot)
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -33,6 +36,31 @@ COOLDOWN_SECONDS = 20
 # ===== РЕЖИМЫ И ПОСЛЕДНИЙ ТЕКСТ =====
 user_mode = {}
 last_text = {}
+
+# ===== СТАТИСТИКА =====
+stats = {
+    "total_photos": 0,
+    "total_users": set(),
+    "today_photos": 0,
+    "today_users": set(),
+    "today_date": date.today(),
+}
+
+
+def reset_daily_stats():
+    today = date.today()
+    if stats["today_date"] != today:
+        stats["today_photos"] = 0
+        stats["today_users"] = set()
+        stats["today_date"] = today
+
+
+def add_stats(user_id: int):
+    reset_daily_stats()
+    stats["total_photos"] += 1
+    stats["total_users"].add(user_id)
+    stats["today_photos"] += 1
+    stats["today_users"].add(user_id)
 
 
 def check_limit(user_id: int):
@@ -163,10 +191,30 @@ def after_result_keyboard(with_summary_button: bool):
             InlineKeyboardButton(text="📝 Сделать краткий конспект", callback_data="make_summary"),
         ])
     rows.append([
+        InlineKeyboardButton(text="📋 Скопировать текст", callback_data="copy_text"),
         InlineKeyboardButton(text="📸 Распознать ещё", callback_data="again"),
+    ])
+    rows.append([
         InlineKeyboardButton(text="❓ Помощь", callback_data="help"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# ===== ОТПРАВКА ТЕКСТА (длинный → файл, короткий → сообщение) =====
+async def send_text_result(message: types.Message, text: str, prefix: str, with_summary_button: bool):
+    if len(text) > 3500:
+        # Длинный текст — отправляем файлом
+        file = BufferedInputFile(text.encode("utf-8"), filename="конспект.txt")
+        await message.answer_document(
+            file,
+            caption=f"{prefix} (текст длинный, отправлен файлом)",
+            reply_markup=after_result_keyboard(with_summary_button),
+        )
+    else:
+        await message.answer(
+            f"{prefix}\n\n{text}",
+            reply_markup=after_result_keyboard(with_summary_button),
+        )
 
 
 # ===== КОМАНДЫ =====
@@ -179,6 +227,21 @@ async def start(message: types.Message):
         "📝 Краткий конспект — распознает и сделает краткую выжимку\n\n"
         "Потом просто пришли фото.",
         reply_markup=start_keyboard(),
+    )
+
+
+@dp.message(Command("stats"))
+async def cmd_stats(message: types.Message):
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("Команда только для администратора.")
+        return
+    reset_daily_stats()
+    await message.answer(
+        f"📊 Статистика\n\n"
+        f"Всего фото: {stats['total_photos']}\n"
+        f"Уникальных пользователей: {len(stats['total_users'])}\n\n"
+        f"Сегодня фото: {stats['today_photos']}\n"
+        f"Сегодня пользователей: {len(stats['today_users'])}"
     )
 
 
@@ -204,6 +267,7 @@ async def cb_howto(callback: types.CallbackQuery):
         "2. Сфоткай конспект\n"
         "3. Пришли фото\n"
         "4. Подожди 5–15 секунд\n\n"
+        "Если текст длинный — бот пришлёт файлом .txt\n"
         "Лимит: 7 фото в день."
     )
     await callback.answer()
@@ -238,6 +302,31 @@ async def cb_again(callback: types.CallbackQuery):
     await callback.answer()
 
 
+@dp.callback_query(F.data == "copy_text")
+async def cb_copy_text(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    text = last_text.get(user_id)
+
+    if not text:
+        await callback.message.answer("Нет последнего текста. Пришли фото.")
+        await callback.answer()
+        return
+
+    # Отправляем в моноширинном виде — удобно копировать
+    if len(text) > 3500:
+        file = BufferedInputFile(text.encode("utf-8"), filename="конспект.txt")
+        await callback.message.answer_document(
+            file,
+            caption="📋 Текст файлом (удобно копировать)",
+        )
+    else:
+        await callback.message.answer(
+            f"📋 Текст для копирования:\n\n<code>{text}</code>",
+            parse_mode="HTML",
+        )
+    await callback.answer()
+
+
 @dp.callback_query(F.data == "make_summary")
 async def cb_make_summary(callback: types.CallbackQuery):
     user_id = callback.from_user.id
@@ -253,11 +342,11 @@ async def cb_make_summary(callback: types.CallbackQuery):
 
     try:
         summary = await summarize_text(text)
-        if len(summary) > 4000:
-            summary = summary[:4000] + "\n\n... (обрезано)"
-        await callback.message.answer(
-            f"📝 Краткий конспект:\n\n{summary}",
-            reply_markup=after_result_keyboard(with_summary_button=False),
+        await send_text_result(
+            callback.message,
+            summary,
+            "📝 Краткий конспект:",
+            with_summary_button=False,
         )
     except Exception as e:
         await callback.message.answer(f"Ошибка: {e}")
@@ -299,21 +388,22 @@ async def handle_photo(message: types.Message):
             return
 
         last_text[user_id] = text
+        add_stats(user_id)
 
         if mode == "summary":
             summary = await summarize_text(text)
-            if len(summary) > 4000:
-                summary = summary[:4000] + "\n\n... (обрезано)"
-            await message.answer(
-                f"📝 Краткий конспект:\n\n{summary}",
-                reply_markup=after_result_keyboard(with_summary_button=False),
+            await send_text_result(
+                message,
+                summary,
+                "📝 Краткий конспект:",
+                with_summary_button=False,
             )
         else:
-            if len(text) > 4000:
-                text = text[:4000] + "\n\n... (текст обрезан)"
-            await message.answer(
-                f"Распознанный текст:\n\n{text}",
-                reply_markup=after_result_keyboard(with_summary_button=True),
+            await send_text_result(
+                message,
+                text,
+                "Распознанный текст:",
+                with_summary_button=True,
             )
 
         increment_limit(user_id)
