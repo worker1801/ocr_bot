@@ -186,9 +186,14 @@ async def ask_gemini(prompt: str, temperature: float = 0.3) -> str:
 
 async def summarize_text(text: str) -> str:
     prompt = (
-        "Сделай краткий конспект этого текста на русском языке. "
-        "Выдели главные мысли, определения и формулы. "
-        "Пиши тезисно, без воды. Не добавляй ничего от себя.\n\n"
+        "Сделай красивый и понятный краткий конспект этого текста на русском языке.\n\n"
+        "Требования к оформлению:\n"
+        "— Используй ТОЛЬКО HTML-теги: <b>...</b> для заголовков и важных слов, <i>...</i> для пояснений.\n"
+        "— НЕ используй markdown: никаких #, ##, *, **, —, ```, дефисов в начале строк.\n"
+        "— Структура: сначала короткое вступление (1–2 предложения), потом 3–6 блоков с эмодзи-заголовками (📌, 💡, ⚡, 🧠, 📖, 🔑).\n"
+        "— В каждом блоке — 2–4 коротких пункта, каждый с новой строки.\n"
+        "— Пиши простым языком, без воды. Не добавляй ничего от себя.\n"
+        "— Текст не должен превышать 3000 символов.\n\n"
         f"Текст:\n{text}"
     )
     return await ask_gemini(prompt, temperature=0.3)
@@ -256,7 +261,10 @@ def after_result_keyboard(with_summary_button: bool):
         InlineKeyboardButton(text="📄 Скачать .txt", callback_data="download_txt"),
     ])
     rows.append([
-        InlineKeyboardButton(text="📤 Поделиться", url=f"https://t.me/share/url?url={BOT_LINK}&text=Попробуй%20этого%20бота%20—%20распознаёт%20рукописные%20конспекты"),
+        InlineKeyboardButton(
+            text="📤 Поделиться",
+            url=f"https://t.me/share/url?url={BOT_LINK}&text=Попробуй%20этого%20бота%20—%20распознаёт%20рукописные%20конспекты",
+        ),
         InlineKeyboardButton(text="📸 Распознать ещё", callback_data="again"),
     ])
     rows.append([
@@ -298,7 +306,7 @@ def quiz_finish_keyboard():
 
 
 # ===== ОТПРАВКА ТЕКСТА =====
-async def send_text_result(message: types.Message, text: str, prefix: str, with_summary_button: bool):
+async def send_text_result(message: types.Message, text: str, prefix: str, with_summary_button: bool, parse_html: bool = False):
     if len(text) > 3500:
         file = BufferedInputFile(text.encode("utf-8"), filename="конспект.txt")
         await message.answer_document(
@@ -306,11 +314,24 @@ async def send_text_result(message: types.Message, text: str, prefix: str, with_
             caption=f"{prefix} (текст длинный, отправлен файлом)",
             reply_markup=after_result_keyboard(with_summary_button),
         )
-    else:
-        await message.answer(
-            f"{prefix}\n\n{text}",
-            reply_markup=after_result_keyboard(with_summary_button),
-        )
+        return
+
+    keyboard = after_result_keyboard(with_summary_button)
+    if parse_html:
+        try:
+            await message.answer(
+                f"{prefix}\n\n{text}",
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+            return
+        except Exception:
+            pass  # если HTML сломан — отправим без разметки
+
+    await message.answer(
+        f"{prefix}\n\n{text}",
+        reply_markup=keyboard,
+    )
 
 
 # ===== КОМАНДЫ =====
@@ -478,6 +499,7 @@ async def cb_make_summary(callback: types.CallbackQuery):
             summary,
             "📝 Краткий конспект:",
             with_summary_button=False,
+            parse_html=True,
         )
     except Exception as e:
         await progress.edit_text(f"❌ Ошибка: {e}")
@@ -669,6 +691,7 @@ async def handle_photo(message: types.Message):
                 summary,
                 "📝 Краткий конспект:",
                 with_summary_button=False,
+                parse_html=True,
             )
         else:
             await progress.delete()
