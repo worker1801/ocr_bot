@@ -30,8 +30,9 @@ user_limits = {}
 LAST_REQUEST = {}
 COOLDOWN_SECONDS = 20
 
-# ===== РЕЖИМЫ =====
+# ===== РЕЖИМЫ И ПОСЛЕДНИЙ ТЕКСТ =====
 user_mode = {}
+last_text = {}
 
 
 def check_limit(user_id: int):
@@ -64,7 +65,7 @@ def check_cooldown(user_id: int):
     return True, 0
 
 
-# ===== OCR =====
+# ===== OCR ФОТО =====
 def compress_image(image_bytes: bytes, max_size: int = 950_000) -> bytes:
     if len(image_bytes) <= max_size:
         return image_bytes
@@ -155,6 +156,19 @@ def start_keyboard():
     ])
 
 
+def after_result_keyboard(with_summary_button: bool):
+    rows = []
+    if with_summary_button:
+        rows.append([
+            InlineKeyboardButton(text="📝 Сделать краткий конспект", callback_data="make_summary"),
+        ])
+    rows.append([
+        InlineKeyboardButton(text="📸 Распознать ещё", callback_data="again"),
+        InlineKeyboardButton(text="❓ Помощь", callback_data="help"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 # ===== КОМАНДЫ =====
 @dp.message(Command("start"))
 async def start(message: types.Message):
@@ -213,9 +227,40 @@ async def cb_about(callback: types.CallbackQuery):
     await callback.message.answer(
         "Бот для распознавания рукописных конспектов.\n"
         "Сделан первокурсником для студентов. Бесплатно.\n\n"
-        "Связь: @твой_телеграм_ник"
+        "Связь: @exchanggw"
     )
     await callback.answer()
+
+
+@dp.callback_query(F.data == "again")
+async def cb_again(callback: types.CallbackQuery):
+    await callback.message.answer("Пришли следующее фото 📸")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "make_summary")
+async def cb_make_summary(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    text = last_text.get(user_id)
+
+    if not text:
+        await callback.message.answer("Нет последнего распознанного текста. Пришли фото.")
+        await callback.answer()
+        return
+
+    await callback.message.answer("Делаю краткий конспект...")
+    await callback.answer()
+
+    try:
+        summary = await summarize_text(text)
+        if len(summary) > 4000:
+            summary = summary[:4000] + "\n\n... (обрезано)"
+        await callback.message.answer(
+            f"📝 Краткий конспект:\n\n{summary}",
+            reply_markup=after_result_keyboard(with_summary_button=False),
+        )
+    except Exception as e:
+        await callback.message.answer(f"Ошибка: {e}")
 
 
 # ===== ФОТО =====
@@ -253,15 +298,23 @@ async def handle_photo(message: types.Message):
             await message.answer("Текст не распознан. Попробуй более чёткое фото.")
             return
 
+        last_text[user_id] = text
+
         if mode == "summary":
             summary = await summarize_text(text)
             if len(summary) > 4000:
                 summary = summary[:4000] + "\n\n... (обрезано)"
-            await message.answer(f"📝 Краткий конспект:\n\n{summary}")
+            await message.answer(
+                f"📝 Краткий конспект:\n\n{summary}",
+                reply_markup=after_result_keyboard(with_summary_button=False),
+            )
         else:
             if len(text) > 4000:
                 text = text[:4000] + "\n\n... (текст обрезан)"
-            await message.answer(f"Распознанный текст:\n\n{text}")
+            await message.answer(
+                f"Распознанный текст:\n\n{text}",
+                reply_markup=after_result_keyboard(with_summary_button=True),
+            )
 
         increment_limit(user_id)
 
