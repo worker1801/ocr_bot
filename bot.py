@@ -21,7 +21,7 @@ dp = Dispatcher()
 OCR_SPACE_URL = "https://api.ocr.space/parse/image"
 GEMINI_URL = (
     "https://generativelanguage.googleapis.com/v1beta/"
-    "models/gemini-2.5-flash:generateContent"
+    "models/gemini-3.5-flash-lite:generateContent"
 )
 
 # ===== ЛИМИТЫ =====
@@ -213,7 +213,7 @@ async def cb_about(callback: types.CallbackQuery):
     await callback.message.answer(
         "Бот для распознавания рукописных конспектов.\n"
         "Сделан первокурсником для студентов. Бесплатно.\n\n"
-        "Связь: @exhanggw"
+        "Связь: @твой_телеграм_ник"
     )
     await callback.answer()
 
