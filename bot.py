@@ -16,7 +16,7 @@ OCR_SPACE_API_KEY = os.getenv("OCR_SPACE_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 # ===== ТВОЙ USER_ID ДЛЯ /stats =====
-ADMIN_ID = 7388518036  # ЗАМЕНИ НА СВОЙ ID (узнать через @userinfobot)
+ADMIN_ID = 123456789  # ЗАМЕНИ НА СВОЙ ID
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -36,6 +36,7 @@ COOLDOWN_SECONDS = 20
 # ===== РЕЖИМЫ И ПОСЛЕДНИЙ ТЕКСТ =====
 user_mode = {}
 last_text = {}
+last_result = {}  # последний отправленный результат (текст или конспект)
 
 # ===== СТАТИСТИКА =====
 stats = {
@@ -191,19 +192,19 @@ def after_result_keyboard(with_summary_button: bool):
             InlineKeyboardButton(text="📝 Сделать краткий конспект", callback_data="make_summary"),
         ])
     rows.append([
-        InlineKeyboardButton(text="📋 Скопировать текст", callback_data="copy_text"),
-        InlineKeyboardButton(text="📸 Распознать ещё", callback_data="again"),
+        InlineKeyboardButton(text="📋 Скопировать", callback_data="copy_text"),
+        InlineKeyboardButton(text="📄 Скачать .txt", callback_data="download_txt"),
     ])
     rows.append([
+        InlineKeyboardButton(text="📸 Распознать ещё", callback_data="again"),
         InlineKeyboardButton(text="❓ Помощь", callback_data="help"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# ===== ОТПРАВКА ТЕКСТА (длинный → файл, короткий → сообщение) =====
+# ===== ОТПРАВКА ТЕКСТА =====
 async def send_text_result(message: types.Message, text: str, prefix: str, with_summary_button: bool):
     if len(text) > 3500:
-        # Длинный текст — отправляем файлом
         file = BufferedInputFile(text.encode("utf-8"), filename="конспект.txt")
         await message.answer_document(
             file,
@@ -267,7 +268,7 @@ async def cb_howto(callback: types.CallbackQuery):
         "2. Сфоткай конспект\n"
         "3. Пришли фото\n"
         "4. Подожди 5–15 секунд\n\n"
-        "Если текст длинный — бот пришлёт файлом .txt\n"
+        "Под ответом есть кнопки: скопировать, скачать .txt, сделать краткий конспект.\n"
         "Лимит: 7 фото в день."
     )
     await callback.answer()
@@ -305,14 +306,13 @@ async def cb_again(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "copy_text")
 async def cb_copy_text(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    text = last_text.get(user_id)
+    text = last_result.get(user_id) or last_text.get(user_id)
 
     if not text:
         await callback.message.answer("Нет последнего текста. Пришли фото.")
         await callback.answer()
         return
 
-    # Отправляем в моноширинном виде — удобно копировать
     if len(text) > 3500:
         file = BufferedInputFile(text.encode("utf-8"), filename="конспект.txt")
         await callback.message.answer_document(
@@ -324,6 +324,24 @@ async def cb_copy_text(callback: types.CallbackQuery):
             f"📋 Текст для копирования:\n\n<code>{text}</code>",
             parse_mode="HTML",
         )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "download_txt")
+async def cb_download_txt(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    text = last_result.get(user_id) or last_text.get(user_id)
+
+    if not text:
+        await callback.message.answer("Нет последнего текста. Пришли фото.")
+        await callback.answer()
+        return
+
+    file = BufferedInputFile(text.encode("utf-8"), filename="конспект.txt")
+    await callback.message.answer_document(
+        file,
+        caption="📄 Твой конспект в файле .txt",
+    )
     await callback.answer()
 
 
@@ -342,6 +360,7 @@ async def cb_make_summary(callback: types.CallbackQuery):
 
     try:
         summary = await summarize_text(text)
+        last_result[user_id] = summary
         await send_text_result(
             callback.message,
             summary,
@@ -388,10 +407,12 @@ async def handle_photo(message: types.Message):
             return
 
         last_text[user_id] = text
+        last_result[user_id] = text
         add_stats(user_id)
 
         if mode == "summary":
             summary = await summarize_text(text)
+            last_result[user_id] = summary
             await send_text_result(
                 message,
                 summary,
