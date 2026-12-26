@@ -11,9 +11,9 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 load_dotenv()
 
-BOT_TOKEN = os.getenv("9182467419:AAGSbTmPXxCyAEhCX38Ztn_lLSMGydZYoIg")
-OCR_SPACE_API_KEY = os.getenv("K8854286493534288957")
-GEMINI_API_KEY = os.getenv("AQ.Ab8RN6KfbZaHCtM6yUThLfEHX9t8ZZ8oVB_UVDvmxgsKEkqmqA")
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+OCR_SPACE_API_KEY = os.getenv("OCR_SPACE_API_KEY")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -31,7 +31,6 @@ LAST_REQUEST = {}
 COOLDOWN_SECONDS = 20
 
 # ===== РЕЖИМЫ =====
-# user_id -> "ocr" | "summary"
 user_mode = {}
 
 
@@ -213,8 +212,8 @@ async def cb_help(callback: types.CallbackQuery):
 async def cb_about(callback: types.CallbackQuery):
     await callback.message.answer(
         "Бот для распознавания рукописных конспектов.\n"
-        "Сделан для студентов. Бесплатно.\n\n"
-        "Связь: @exchanggw"
+        "Сделан первокурсником для студентов. Бесплатно.\n\n"
+        "Связь: @exhanggw"
     )
     await callback.answer()
 
