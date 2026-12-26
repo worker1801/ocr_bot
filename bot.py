@@ -20,6 +20,8 @@ ADMIN_ID = 7388518036
 
 BANNER_URL = "AgACAgIAAxkBAAOPazAKkHCTiAqnG2q37gnMF3QrkU0AAowoaxtj_IBJiSRTCoXyXscBAAMCAAN5AAM9BA"
 
+BOT_LINK = "https://t.me/notescribe_bot"  # ЗАМЕНИ на ссылку своего бота
+
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
@@ -217,6 +219,12 @@ async def generate_quiz(text: str, num_questions: int = 5) -> list:
     return questions
 
 
+# ===== ПРОГРЕСС-БАР =====
+def progress_bar(current: int, total: int, length: int = 10) -> str:
+    filled = int(length * current / total)
+    return "▓" * filled + "░" * (length - filled)
+
+
 # ===== КНОПКИ =====
 def start_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -248,13 +256,16 @@ def after_result_keyboard(with_summary_button: bool):
         InlineKeyboardButton(text="📄 Скачать .txt", callback_data="download_txt"),
     ])
     rows.append([
+        InlineKeyboardButton(text="📤 Поделиться", url=f"https://t.me/share/url?url={BOT_LINK}&text=Попробуй%20этого%20бота%20—%20распознаёт%20рукописные%20конспекты"),
         InlineKeyboardButton(text="📸 Распознать ещё", callback_data="again"),
+    ])
+    rows.append([
         InlineKeyboardButton(text="❓ Помощь", callback_data="help"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def quiz_keyboard(options: list, question_idx: int):
+def quiz_keyboard(options: list, question_idx: int, total: int):
     rows = []
     for i, option in enumerate(options):
         short = option[:30] + ("…" if len(option) > 30 else "")
@@ -266,6 +277,7 @@ def quiz_keyboard(options: list, question_idx: int):
         ])
     rows.append([
         InlineKeyboardButton(text="🔁 Пересоздать тест", callback_data="remake_quiz"),
+        InlineKeyboardButton(text="⏹ Прервать", callback_data="stop_quiz"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -275,6 +287,12 @@ def quiz_finish_keyboard():
         [
             InlineKeyboardButton(text="🔁 Пересоздать тест", callback_data="remake_quiz"),
             InlineKeyboardButton(text="📸 Распознать ещё", callback_data="again"),
+        ],
+        [
+            InlineKeyboardButton(
+                text="📤 Поделиться",
+                url=f"https://t.me/share/url?url={BOT_LINK}&text=Попробуй%20этого%20бота%20—%20распознаёт%20рукописные%20конспекты",
+            ),
         ],
     ])
 
@@ -361,7 +379,7 @@ async def cb_howto(callback: types.CallbackQuery):
         "2. Сфоткай конспект\n"
         "3. Пришли фото\n"
         "4. Подожди 5–15 секунд\n\n"
-        "Под ответом есть кнопки: краткий конспект, тест, скопировать, скачать .txt.\n"
+        "Под ответом есть кнопки: краткий конспект, тест, скопировать, скачать .txt, поделиться.\n"
         "Лимит: 7 фото в день."
     )
     await callback.answer()
@@ -518,17 +536,40 @@ async def cb_remake_quiz(callback: types.CallbackQuery):
         await progress.edit_text(f"❌ Не удалось составить тест: {e}")
 
 
+@dp.callback_query(F.data == "stop_quiz")
+async def cb_stop_quiz(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    state = quiz_state.pop(user_id, None)
+    await callback.answer()
+    if not state:
+        await callback.message.answer("Тест уже неактивен.")
+        return
+    total = len(state["questions"])
+    correct = state["correct"]
+    answered = state["index"]
+    await callback.message.answer(
+        f"⏹ Тест прерван.\n\n"
+        f"Отвечено: {answered} из {total}\n"
+        f"Правильных: {correct}"
+    )
+
+
 async def send_question(message: types.Message, user_id: int):
     state = quiz_state.get(user_id)
     if not state:
         return
     idx = state["index"]
-    if idx >= len(state["questions"]):
+    total = len(state["questions"])
+    if idx >= total:
         return
     q = state["questions"][idx]
+    bar = progress_bar(idx, total)
+    percent = int(idx * 100 / total)
     await message.answer(
-        f"Вопрос {idx + 1} из {len(state['questions'])}:\n\n{q['question']}",
-        reply_markup=quiz_keyboard(q["options"], idx),
+        f"🧠 Вопрос {idx + 1} из {total}\n"
+        f"{bar} {percent}%\n\n"
+        f"{q['question']}",
+        reply_markup=quiz_keyboard(q["options"], idx, total),
     )
 
 
