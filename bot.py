@@ -141,6 +141,9 @@ quiz_state = {}
 # ===== ОТЗЫВЫ =====
 review_state = {}
 
+# ===== ВОПРОСЫ ПО КОНСПЕКТУ =====
+asking_question = {}
+
 # ===== СТАТИСТИКА =====
 stats = {
     "total_photos": 0,
@@ -295,6 +298,17 @@ async def summarize_text(text: str) -> str:
     return await ask_gemini(prompt, temperature=0.3)
 
 
+async def answer_question(context: str, question: str) -> str:
+    prompt = (
+        "Ты — помощник студента. Ответь на вопрос, опираясь ТОЛЬКО на приведённый ниже текст. "
+        "Если в тексте нет ответа — честно скажи «В этом конспекте нет ответа на этот вопрос».\n"
+        "Отвечай кратко, понятно, на русском языке. Можно использовать HTML-теги <b>, <i>.\n\n"
+        f"Текст конспекта:\n{context}\n\n"
+        f"Вопрос: {question}"
+    )
+    return await ask_gemini(prompt, temperature=0.4)
+
+
 async def generate_quiz(text: str, num_questions: int = 5) -> list:
     prompt = (
         f"Составь тест из {num_questions} вопросов по этому тексту на русском языке. "
@@ -355,6 +369,7 @@ def after_result_keyboard(with_summary_button: bool):
         ])
     rows.append([
         InlineKeyboardButton(text="🧠 Составить тест", callback_data="make_quiz"),
+        InlineKeyboardButton(text="💬 Спросить по конспекту", callback_data="ask_question"),
     ])
     rows.append([
         InlineKeyboardButton(text="📋 Скопировать", callback_data="copy_text"),
@@ -475,7 +490,8 @@ async def start(message: types.Message):
                 "Я умею:\n"
                 "📸 Распознавать рукописный текст с фото\n"
                 "📝 Делать краткий конспект\n"
-                "🧠 Составлять тесты для самопроверки\n\n"
+                "🧠 Составлять тесты для самопроверки\n"
+                "💬 Отвечать на вопросы по конспекту\n\n"
                 "━━━━━━━━━━━━━━━━\n"
                 "Выбери режим и пришли фото:"
             ),
@@ -686,7 +702,7 @@ async def cb_howto(callback: types.CallbackQuery):
         "2. Сфоткай конспект\n"
         "3. Пришли фото\n"
         "4. Подожди 5–15 секунд\n\n"
-        "Под ответом есть кнопки: краткий конспект, тест, скопировать, скачать .txt, поделиться.\n"
+        "Под ответом есть кнопки: краткий конспект, тест, вопрос, скопировать, скачать .txt, поделиться.\n"
         "Лимит: 7 фото в день."
     )
     await callback.answer()
@@ -789,6 +805,25 @@ async def cb_make_summary(callback: types.CallbackQuery):
         )
     except Exception as e:
         await progress.edit_text(f"❌ Ошибка: {e}")
+
+
+# ===== ВОПРОС ПО КОНСПЕКТУ =====
+@dp.callback_query(F.data == "ask_question")
+async def cb_ask_question(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    text = last_text.get(user_id)
+
+    if not text:
+        await callback.message.answer("Нет последнего текста. Пришли фото конспекта.")
+        await callback.answer()
+        return
+
+    asking_question[user_id] = True
+    await callback.message.answer(
+        "💬 Напиши свой вопрос по этому конспекту.\n"
+        "Например: «Что такое X?» или «Объясни проще»."
+    )
+    await callback.answer()
 # ===== ТЕСТ =====
 @dp.callback_query(F.data == "make_quiz")
 async def cb_make_quiz(callback: types.CallbackQuery):
@@ -995,12 +1030,58 @@ async def handle_photo(message: types.Message):
             await message.answer(f"Ошибка: {e}")
 
 
-# ===== ТЕКСТОВЫЕ СООБЩЕНИЯ (отзывы) =====
+# ===== ТЕКСТОВЫЕ СООБЩЕНИЯ (вопросы и отзывы) =====
 @dp.message()
 async def handle_text(message: types.Message):
     user_id = message.from_user.id
-    state = review_state.get(user_id)
 
+    # 1. Если ждём вопрос по конспекту
+    if asking_question.get(user_id):
+        question = message.text.strip() if message.text else ""
+        if not question:
+            await message.answer("Напиши вопрос текстом.")
+            return
+
+        context = last_text.get(user_id, "")
+        if not context:
+            asking_question.pop(user_id, None)
+            await message.answer("Конспект потерялся. Пришли фото заново.")
+            return
+
+        asking_question.pop(user_id, None)
+        progress = await message.answer("🧠 Думаю над ответом...")
+
+        try:
+            answer = await answer_question(context, question)
+            await progress.delete()
+
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="💬 Задать ещё вопрос", callback_data="ask_question"),
+                    InlineKeyboardButton(text="🧠 Составить тест", callback_data="make_quiz"),
+                ],
+                [
+                    InlineKeyboardButton(text="📸 Распознать ещё", callback_data="again"),
+                ],
+            ])
+
+            try:
+                await message.answer(
+                    f"💬 <b>Ответ:</b>\n\n{answer}",
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                )
+            except Exception:
+                await message.answer(
+                    f"💬 Ответ:\n\n{answer}",
+                    reply_markup=keyboard,
+                )
+        except Exception as e:
+            await progress.edit_text(f"❌ Ошибка: {e}")
+        return
+
+    # 2. Если ждём текст отзыва
+    state = review_state.get(user_id)
     if state and state.get("waiting_text"):
         rating = state["rating"]
         text = message.text.strip() if message.text else ""
@@ -1011,6 +1092,7 @@ async def handle_text(message: types.Message):
         await send_review_to_admin(review_id, user_id, rating, text)
         return
 
+    # 3. Всё остальное
     await message.answer(
         "Я понимаю только фото 📸\n"
         "Выбери режим через /start и пришли фото."
@@ -1035,6 +1117,7 @@ async def start_web_server():
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
     print(f"Web server started on port {port}")
+
 
 async def main():
     await start_web_server()
