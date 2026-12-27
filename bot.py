@@ -4,6 +4,7 @@ import json
 import base64
 import asyncio
 import sqlite3
+import html
 import aiohttp
 from datetime import date, datetime
 from PIL import Image
@@ -22,7 +23,7 @@ ADMIN_ID = 7388518036
 
 BANNER_URL = "AgACAgIAAxkBAAOPazAKkHCTiAqnG2q37gnMF3QrkU0AAowoaxtj_IBJiSRTCoXyXscBAAMCAAN5AAM9BA"
 
-BOT_LINK = "https://t.me/notescribe_bot"
+BOT_LINK = "https://t.me/твой_бот"
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -841,8 +842,9 @@ async def cb_copy_text(callback: types.CallbackQuery):
             caption="📋 Текст файлом (удобно копировать)",
         )
     else:
+        safe_text = html.escape(text)
         await callback.message.answer(
-            f"📋 Текст для копирования:\n\n<code>{text}</code>",
+            f"📋 <b>Нажми на блок, чтобы скопировать:</b>\n\n<pre>{safe_text}</pre>",
             parse_mode="HTML",
         )
     await callback.answer()
