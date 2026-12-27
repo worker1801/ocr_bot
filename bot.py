@@ -2,6 +2,7 @@ import os
 import io
 import json
 import asyncio
+import sqlite3
 import aiohttp
 from datetime import date, datetime
 from PIL import Image
@@ -20,7 +21,7 @@ ADMIN_ID = 7388518036
 
 BANNER_URL = "AgACAgIAAxkBAAOPazAKkHCTiAqnG2q37gnMF3QrkU0AAowoaxtj_IBJiSRTCoXyXscBAAMCAAN5AAM9BA"
 
-BOT_LINK = "https://t.me/notescribe_bot"  # ЗАМЕНИ на ссылку своего бота
+BOT_LINK = "https://t.me/твой_бот"
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -30,6 +31,70 @@ GEMINI_URL = (
     "https://generativelanguage.googleapis.com/v1beta/"
     "models/gemini-3.5-flash-lite:generateContent"
 )
+
+# ===== БАЗА ДАННЫХ =====
+DB_PATH = "reviews.db"
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS reviews (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            rating INTEGER NOT NULL,
+            text TEXT,
+            created_at TEXT NOT NULL,
+            approved INTEGER DEFAULT 0
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def save_review(user_id: int, rating: int, text: str):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO reviews (user_id, rating, text, created_at) VALUES (?, ?, ?, ?)",
+        (user_id, rating, text, datetime.now().isoformat()),
+    )
+    review_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return review_id
+
+
+def approve_review(review_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("UPDATE reviews SET approved = 1 WHERE id = ?", (review_id,))
+    conn.commit()
+    conn.close()
+
+
+def delete_review(review_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM reviews WHERE id = ?", (review_id,))
+    conn.commit()
+    conn.close()
+
+
+def get_approved_reviews(limit: int = 10):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT rating, text, created_at FROM reviews WHERE approved = 1 ORDER BY id DESC LIMIT ?",
+        (limit,),
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+
+init_db()
 
 # ===== ЛИМИТЫ =====
 DAILY_LIMIT = 7
@@ -44,6 +109,10 @@ last_result = {}
 
 # ===== ТЕСТЫ =====
 quiz_state = {}
+
+# ===== ОТЗЫВЫ =====
+# user_id -> {"rating": int, "waiting_text": bool}
+review_state = {}
 
 # ===== СТАТИСТИКА =====
 stats = {
@@ -242,6 +311,10 @@ def start_keyboard():
             InlineKeyboardButton(text="❓ Помощь", callback_data="help"),
         ],
         [
+            InlineKeyboardButton(text="⭐ Оставить отзыв", callback_data="review_start"),
+            InlineKeyboardButton(text="💬 Отзывы", callback_data="reviews_show"),
+        ],
+        [
             InlineKeyboardButton(text="ℹ️ О боте", callback_data="about"),
         ],
     ])
@@ -305,6 +378,35 @@ def quiz_finish_keyboard():
     ])
 
 
+def rating_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="1 ⭐", callback_data="rate_1"),
+            InlineKeyboardButton(text="2 ⭐", callback_data="rate_2"),
+            InlineKeyboardButton(text="3 ⭐", callback_data="rate_3"),
+            InlineKeyboardButton(text="4 ⭐", callback_data="rate_4"),
+            InlineKeyboardButton(text="5 ⭐", callback_data="rate_5"),
+        ],
+    ])
+
+
+def review_moderation_keyboard(review_id: int):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Опубликовать", callback_data=f"rev_approve_{review_id}"),
+            InlineKeyboardButton(text="❌ Удалить", callback_data=f"rev_delete_{review_id}"),
+        ],
+    ])
+
+
+def skip_text_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="Пропустить", callback_data="review_skip_text"),
+        ],
+    ])
+
+
 # ===== ОТПРАВКА ТЕКСТА =====
 async def send_text_result(message: types.Message, text: str, prefix: str, with_summary_button: bool, parse_html: bool = False):
     if len(text) > 3500:
@@ -326,7 +428,7 @@ async def send_text_result(message: types.Message, text: str, prefix: str, with_
             )
             return
         except Exception:
-            pass  # если HTML сломан — отправим без разметки
+            pass
 
     await message.answer(
         f"{prefix}\n\n{text}",
@@ -378,6 +480,148 @@ async def cmd_stats(message: types.Message):
     )
 
 
+@dp.message(Command("review"))
+async def cmd_review(message: types.Message):
+    await message.answer(
+        "⭐ Оцени бота от 1 до 5:",
+        reply_markup=rating_keyboard(),
+    )
+
+
+@dp.message(Command("reviews"))
+async def cmd_reviews(message: types.Message):
+    rows = get_approved_reviews(10)
+    if not rows:
+        await message.answer("Пока нет отзывов.")
+        return
+    text = "💬 <b>Последние отзывы:</b>\n\n"
+    for rating, review_text, created_at in rows:
+        stars = "⭐" * rating
+        date_str = created_at[:10]
+        if review_text:
+            text += f"{stars} — {review_text}\n<i>{date_str}</i>\n\n"
+        else:
+            text += f"{stars} — без текста\n<i>{date_str}</i>\n\n"
+    if len(text) > 4000:
+        text = text[:4000] + "\n... (обрезано)"
+    await message.answer(text, parse_mode="HTML")
+
+
+# ===== ОТЗЫВЫ (callback) =====
+@dp.callback_query(F.data == "review_start")
+async def cb_review_start(callback: types.CallbackQuery):
+    await callback.message.answer(
+        "⭐ Оцени бота от 1 до 5:",
+        reply_markup=rating_keyboard(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "reviews_show")
+async def cb_reviews_show(callback: types.CallbackQuery):
+    rows = get_approved_reviews(10)
+    if not rows:
+        await callback.message.answer("Пока нет отзывов. Будь первым!")
+        await callback.answer()
+        return
+    text = "💬 <b>Последние отзывы:</b>\n\n"
+    for rating, review_text, created_at in rows:
+        stars = "⭐" * rating
+        date_str = created_at[:10]
+        if review_text:
+            text += f"{stars} — {review_text}\n<i>{date_str}</i>\n\n"
+        else:
+            text += f"{stars} — без текста\n<i>{date_str}</i>\n\n"
+    if len(text) > 4000:
+        text = text[:4000] + "\n... (обрезано)"
+    await callback.message.answer(text, parse_mode="HTML")
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("rate_"))
+async def cb_rate(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    try:
+        rating = int(callback.data.split("_")[1])
+    except (ValueError, IndexError):
+        await callback.answer()
+        return
+
+    review_state[user_id] = {"rating": rating, "waiting_text": True}
+    await callback.message.answer(
+        f"Ты поставил {rating} ⭐.\n\n"
+        "Теперь напиши пару слов о боте (или нажми «Пропустить»):",
+        reply_markup=skip_text_keyboard(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "review_skip_text")
+async def cb_review_skip(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    state = review_state.get(user_id)
+    if not state:
+        await callback.answer("Сессия отзыва истекла.")
+        return
+
+    rating = state["rating"]
+    review_id = save_review(user_id, rating, "")
+    review_state.pop(user_id, None)
+
+    await callback.message.answer("Спасибо за отзыв! Он отправлен на модерацию.")
+    await callback.answer()
+
+    await send_review_to_admin(review_id, user_id, rating, "")
+
+
+async def send_review_to_admin(review_id: int, user_id: int, rating: int, text: str):
+    stars = "⭐" * rating
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"⭐ <b>Новый отзыв</b>\n\n"
+            f"Оценка: {stars}\n"
+            f"Текст: {text or '(без текста)'}\n"
+            f"ID: {review_id}\n"
+            f"От: {user_id}",
+            parse_mode="HTML",
+            reply_markup=review_moderation_keyboard(review_id),
+        )
+    except Exception as e:
+        print(f"Не удалось отправить отзыв админу: {e}")
+
+
+@dp.callback_query(F.data.startswith("rev_approve_"))
+async def cb_rev_approve(callback: types.CallbackQuery):
+    try:
+        review_id = int(callback.data.split("_")[2])
+    except (ValueError, IndexError):
+        await callback.answer()
+        return
+    approve_review(review_id)
+    await callback.message.edit_text(
+        callback.message.text + "\n\n✅ <b>Опубликован</b>",
+        parse_mode="HTML",
+    )
+    await callback.answer("Опубликовано")
+
+
+@dp.callback_query(F.data.startswith("rev_delete_"))
+async def cb_rev_delete(callback: types.CallbackQuery):
+    try:
+        review_id = int(callback.data.split("_")[2])
+    except (ValueError, IndexError):
+        await callback.answer()
+        return
+    delete_review(review_id)
+    await callback.message.edit_text(
+        callback.message.text + "\n\n❌ <b>Удалён</b>",
+        parse_mode="HTML",
+    )
+    await callback.answer("Удалено")
+
+
+# ===== ОСТАЛЬНЫЕ CALLBACK =====
 @dp.callback_query(F.data == "mode_ocr")
 async def cb_mode_ocr(callback: types.CallbackQuery):
     user_mode[callback.from_user.id] = "ocr"
@@ -424,7 +668,7 @@ async def cb_about(callback: types.CallbackQuery):
     await callback.message.answer(
         "Бот для распознавания рукописных конспектов.\n"
         "Сделал первокурсник для студентов. Бесплатно.\n\n"
-        "Связь: @твой_телеграм_ник"
+        "Связь: @exchangww"
     )
     await callback.answer()
 
@@ -711,9 +955,23 @@ async def handle_photo(message: types.Message):
             await message.answer(f"Ошибка: {e}")
 
 
-# ===== ОСТАЛЬНЫЕ СООБЩЕНИЯ =====
+# ===== ТЕКСТОВЫЕ СООБЩЕНИЯ (отзывы) =====
 @dp.message()
-async def unknown_message(message: types.Message):
+async def handle_text(message: types.Message):
+    user_id = message.from_user.id
+    state = review_state.get(user_id)
+
+    # Если ждём текст отзыва
+    if state and state.get("waiting_text"):
+        rating = state["rating"]
+        text = message.text.strip() if message.text else ""
+        review_state.pop(user_id, None)
+
+        review_id = save_review(user_id, rating, text)
+        await message.answer("Спасибо за отзыв! Он отправлен на модерацию.")
+        await send_review_to_admin(review_id, user_id, rating, text)
+        return
+
     await message.answer(
         "Я понимаю только фото 📸\n"
         "Выбери режим через /start и пришли фото."
