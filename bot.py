@@ -12,7 +12,7 @@ from PIL import Image
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BufferedInputFile
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BufferedInputFile, ReactionTypeEmoji
 
 load_dotenv()
 
@@ -24,7 +24,7 @@ ADMIN_ID = 7388518036
 
 BANNER_URL = "AgACAgIAAxkBAAOPazAKkHCTiAqnG2q37gnMF3QrkU0AAowoaxtj_IBJiSRTCoXyXscBAAMCAAN5AAM9BA"
 
-BOT_LINK = "https://t.me/твой_бот"
+BOT_LINK = "https://t.me/notescribe_bot"
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -210,6 +210,36 @@ def check_cooldown(user_id: int):
             return False, int(COOLDOWN_SECONDS - diff)
     LAST_REQUEST[user_id] = now
     return True, 0
+
+
+# ===== УТИЛИТЫ «ЖИВОСТИ» =====
+async def typing(chat_id: int):
+    try:
+        await bot.send_chat_action(chat_id, "typing")
+    except Exception:
+        pass
+
+
+async def react_ok(message: types.Message):
+    try:
+        await bot.set_message_reaction(
+            message.chat.id,
+            message.message_id,
+            [ReactionTypeEmoji(emoji="✅")],
+        )
+    except Exception:
+        pass
+
+
+async def react_wait(message: types.Message):
+    try:
+        await bot.set_message_reaction(
+            message.chat.id,
+            message.message_id,
+            [ReactionTypeEmoji(emoji="⏳")],
+        )
+    except Exception:
+        pass
 
 
 # ===== ОПОВЕЩЕНИЕ АДМИНУ =====
@@ -421,9 +451,7 @@ async def recognize_formulas(image_bytes: bytes) -> str:
         return ""
 
 
-# ===== РЕНДЕР ФОРМУЛ В КАРТИНКУ =====
 def latex_to_image_url(latex: str) -> str:
-    """Формирует URL для рендера LaTeX в PNG через CodeCogs."""
     encoded = quote(latex.strip(), safe="")
     return f"https://latex.codecogs.com/png.latex?{encoded}"
 
@@ -446,7 +474,7 @@ async def summarize_text(text: str, style: str = "short") -> str:
             "Пиши простым языком, без воды.\n\n"
             f"Текст:\n{text}"
         )
-    else:  # formulas
+    else:
         prompt = (
             "Выдели из этого текста ВСЕ формулы, уравнения и математические выражения.\n"
             "Запиши их в формате LaTeX: $...$ для строчных, $$...$$ для блочных.\n"
@@ -663,7 +691,7 @@ async def send_text_result(message: types.Message, text: str, prefix: str, with_
     if parse_html:
         try:
             await message.answer(
-                f"{prefix}\n\n{text}",
+                f"{prefix}\n\n{text}\n\n━━━━━━━━━━━━━━━━",
                 parse_mode="HTML",
                 reply_markup=keyboard,
             )
@@ -672,7 +700,7 @@ async def send_text_result(message: types.Message, text: str, prefix: str, with_
             pass
 
     await message.answer(
-        f"{prefix}\n\n{text}",
+        f"{prefix}\n\n{text}\n\n━━━━━━━━━━━━━━━━",
         reply_markup=keyboard,
     )
 
@@ -681,6 +709,7 @@ async def send_text_result(message: types.Message, text: str, prefix: str, with_
 @dp.message(Command("start"))
 async def start(message: types.Message):
     user_mode[message.from_user.id] = "ocr"
+    await typing(message.chat.id)
     try:
         await message.answer_photo(
             photo=BANNER_URL,
@@ -711,6 +740,7 @@ async def start(message: types.Message):
 
 @dp.message(Command("mode"))
 async def cmd_mode(message: types.Message):
+    await typing(message.chat.id)
     await message.answer(
         "Выбери режим или действие:",
         reply_markup=mode_keyboard(),
@@ -944,7 +974,7 @@ async def cb_about(callback: types.CallbackQuery):
     await callback.message.answer(
         "Бот для распознавания рукописных конспектов.\n"
         "Сделал первокурсник для студентов. Бесплатно.\n\n"
-        "Связь: @твой_телеграм_ник"
+        "Связь: @exchanggw"
     )
     await callback.answer()
 
@@ -1245,10 +1275,12 @@ async def cb_quiz_answer(callback: types.CallbackQuery):
 async def handle_photo(message: types.Message):
     user_id = message.from_user.id
 
-    # 1. Решение теста (Gemini Vision, без OCR)
+    # 1. Решение теста (Gemini Vision)
     if solving_test.get(user_id):
         solving_test.pop(user_id, None)
+        await react_wait(message)
         photo = message.photo[-1]
+        await typing(message.chat.id)
         progress = await message.answer("🧠 Решаю тест...")
 
         try:
@@ -1256,6 +1288,7 @@ async def handle_photo(message: types.Message):
             image_bytes = compress_image(file_bytes.read())
             answer = await solve_test(image_bytes)
             await progress.delete()
+            await react_ok(message)
 
             keyboard = InlineKeyboardMarkup(inline_keyboard=[
                 [
@@ -1270,7 +1303,7 @@ async def handle_photo(message: types.Message):
 
             try:
                 await message.answer(
-                    f"🧠 <b>Ответы:</b>\n\n{answer}",
+                    f"🧠 <b>Ответы:</b>\n\n{answer}\n\n━━━━━━━━━━━━━━━━",
                     parse_mode="HTML",
                     reply_markup=keyboard,
                 )
@@ -1283,10 +1316,12 @@ async def handle_photo(message: types.Message):
             await progress.edit_text(f"❌ Ошибка: {e}")
         return
 
-    # 2. Формулы (Gemini Vision → картинки через CodeCogs)
+    # 2. Формулы (Gemini Vision → картинки)
     if formulas_mode.get(user_id):
         formulas_mode.pop(user_id, None)
+        await react_wait(message)
         photo = message.photo[-1]
+        await typing(message.chat.id)
         progress = await message.answer("🧮 Распознаю формулы...")
 
         try:
@@ -1294,6 +1329,7 @@ async def handle_photo(message: types.Message):
             image_bytes = compress_image(file_bytes.read())
             formulas = await recognize_formulas(image_bytes)
             await progress.delete()
+            await react_ok(message)
 
             keyboard = InlineKeyboardMarkup(inline_keyboard=[
                 [
@@ -1302,7 +1338,6 @@ async def handle_photo(message: types.Message):
                 ],
             ])
 
-            # Извлекаем формулы в $$...$$ и рендерим каждую картинкой
             parts = formulas.split("$$")
             latex_list = []
             for i in range(1, len(parts), 2):
@@ -1329,7 +1364,6 @@ async def handle_photo(message: types.Message):
                     reply_markup=keyboard,
                 )
             else:
-                # Fallback — отправляем текстом
                 await message.answer(
                     f"🧮 <b>Формулы (LaTeX):</b>\n\n<pre>{html.escape(formulas)}</pre>",
                     parse_mode="HTML",
@@ -1355,6 +1389,9 @@ async def handle_photo(message: types.Message):
 
     mode = user_mode.get(user_id, "ocr")
     photo = message.photo[-1]
+
+    await react_wait(message)
+    await typing(message.chat.id)
 
     progress = await message.answer(
         f"⏳ Скачиваю фото... (осталось: {remaining - 1})"
@@ -1396,6 +1433,7 @@ async def handle_photo(message: types.Message):
                 with_summary_button=True,
             )
 
+        await react_ok(message)
         increment_limit(user_id)
 
     except Exception as e:
@@ -1436,6 +1474,8 @@ async def handle_document(message: types.Message):
         )
         return
 
+    await react_wait(message)
+    await typing(message.chat.id)
     progress = await message.answer("📄 Скачиваю PDF...")
 
     try:
@@ -1461,6 +1501,7 @@ async def handle_document(message: types.Message):
             "📄 Распознанный PDF:",
             with_summary_button=True,
         )
+        await react_ok(message)
 
         increment_limit(user_id)
 
@@ -1471,7 +1512,7 @@ async def handle_document(message: types.Message):
             await message.answer(f"Ошибка: {e}")
 
 
-# ===== ТЕКСТОВЫЕ СООБЩЕНИЯ (вопросы и отзывы) =====
+# ===== ТЕКСТОВЫЕ СООБЩЕНИЯ =====
 @dp.message()
 async def handle_text(message: types.Message):
     user_id = message.from_user.id
@@ -1489,6 +1530,7 @@ async def handle_text(message: types.Message):
             return
 
         asking_question.pop(user_id, None)
+        await typing(message.chat.id)
         progress = await message.answer("🧠 Думаю над ответом...")
 
         try:
@@ -1507,7 +1549,7 @@ async def handle_text(message: types.Message):
 
             try:
                 await message.answer(
-                    f"💬 <b>Ответ:</b>\n\n{answer}",
+                    f"💬 <b>Ответ:</b>\n\n{answer}\n\n━━━━━━━━━━━━━━━━",
                     parse_mode="HTML",
                     reply_markup=keyboard,
                 )
