@@ -21,7 +21,7 @@ ADMIN_ID = 7388518036
 
 BANNER_URL = "AgACAgIAAxkBAAOPazAKkHCTiAqnG2q37gnMF3QrkU0AAowoaxtj_IBJiSRTCoXyXscBAAMCAAN5AAM9BA"
 
-BOT_LINK = "https://t.me/notescribe_bot"
+BOT_LINK = "https://t.me/твой_бот"
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -710,7 +710,7 @@ async def cb_about(callback: types.CallbackQuery):
     await callback.message.answer(
         "Бот для распознавания рукописных конспектов.\n"
         "Сделал первокурсник для студентов. Бесплатно.\n\n"
-        "Связь: @exchanggw"
+        "Связь: @твой_телеграм_ник"
     )
     await callback.answer()
 
@@ -789,8 +789,6 @@ async def cb_make_summary(callback: types.CallbackQuery):
         )
     except Exception as e:
         await progress.edit_text(f"❌ Ошибка: {e}")
-
-
 # ===== ТЕСТ =====
 @dp.callback_query(F.data == "make_quiz")
 async def cb_make_quiz(callback: types.CallbackQuery):
@@ -920,4 +918,128 @@ async def cb_quiz_answer(callback: types.CallbackQuery):
         await callback.message.answer(
             f"🏁 Тест завершён!\n\n"
             f"Правильных ответов: {correct} из {total}",
-            reply_markup=quiz_fin
+            reply_markup=quiz_finish_keyboard(),
+        )
+        quiz_state.pop(user_id, None)
+    else:
+        await send_question(callback.message, user_id)
+
+
+# ===== ФОТО =====
+@dp.message(F.photo)
+async def handle_photo(message: types.Message):
+    user_id = message.from_user.id
+
+    ok, wait = check_cooldown(user_id)
+    if not ok:
+        await message.answer(f"⏳ Слишком часто. Подожди {wait} сек.")
+        return
+
+    allowed, remaining = check_limit(user_id)
+    if not allowed:
+        await message.answer(
+            "🚫 Ты исчерпал лимит на сегодня (7 фото).\n"
+            "Попробуй завтра — лимит обновится в полночь."
+        )
+        return
+
+    mode = user_mode.get(user_id, "ocr")
+    photo = message.photo[-1]
+
+    progress = await message.answer(
+        f"⏳ Скачиваю фото... (осталось: {remaining - 1})"
+    )
+
+    try:
+        file_bytes = await bot.download(photo)
+        await progress.edit_text("🔍 Распознаю текст...")
+
+        image_bytes = compress_image(file_bytes.read())
+        text = await recognize_handwriting(image_bytes)
+
+        if not text:
+            await progress.edit_text("❌ Текст не распознан. Попробуй более чёткое фото.")
+            return
+
+        last_text[user_id] = text
+        last_result[user_id] = text
+        add_stats(user_id)
+
+        if mode == "summary":
+            await progress.edit_text("📝 Делаю краткий конспект...")
+            summary = await summarize_text(text)
+            await progress.delete()
+            last_result[user_id] = summary
+            await send_text_result(
+                message,
+                summary,
+                "📝 Краткий конспект:",
+                with_summary_button=False,
+                parse_html=True,
+            )
+        else:
+            await progress.delete()
+            await send_text_result(
+                message,
+                text,
+                "Распознанный текст:",
+                with_summary_button=True,
+            )
+
+        increment_limit(user_id)
+
+    except Exception as e:
+        try:
+            await progress.edit_text(f"❌ Ошибка: {e}")
+        except Exception:
+            await message.answer(f"Ошибка: {e}")
+
+
+# ===== ТЕКСТОВЫЕ СООБЩЕНИЯ (отзывы) =====
+@dp.message()
+async def handle_text(message: types.Message):
+    user_id = message.from_user.id
+    state = review_state.get(user_id)
+
+    if state and state.get("waiting_text"):
+        rating = state["rating"]
+        text = message.text.strip() if message.text else ""
+        review_state.pop(user_id, None)
+
+        review_id = save_review(user_id, rating, text)
+        await message.answer("Спасибо за отзыв! Он отправлен на модерацию.")
+        await send_review_to_admin(review_id, user_id, rating, text)
+        return
+
+    await message.answer(
+        "Я понимаю только фото 📸\n"
+        "Выбери режим через /start и пришли фото."
+    )
+
+
+# ===== ВЕБ-СЕРВЕР ДЛЯ RENDER =====
+from aiohttp import web
+
+
+async def start_web_server():
+    async def health(request):
+        return web.Response(text="Bot is running")
+
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", 10000))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    print(f"Web server started on port {port}")
+
+async def main():
+    await start_web_server()
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
