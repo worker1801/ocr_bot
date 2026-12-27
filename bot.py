@@ -52,6 +52,15 @@ def init_db():
             approved INTEGER DEFAULT 0
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            kind TEXT DEFAULT 'ocr',
+            created_at TEXT NOT NULL
+        )
+    """)
     conn.commit()
     conn.close()
 
@@ -125,6 +134,49 @@ def get_reviews_stats():
     }
 
 
+def save_history(user_id: int, text: str, kind: str = "ocr"):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO history (user_id, text, kind, created_at) VALUES (?, ?, ?, ?)",
+        (user_id, text, kind, datetime.now().isoformat()),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_history(user_id: int, limit: int = 5):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT id, text, kind, created_at FROM history WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+        (user_id, limit),
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+
+def get_history_item(item_id: int, user_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT id, text, kind, created_at FROM history WHERE id = ? AND user_id = ?",
+        (item_id, user_id),
+    )
+    row = cur.fetchone()
+    conn.close()
+    return row
+
+
+def delete_history(user_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM history WHERE user_id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+
+
 init_db()
 
 # ===== ЛИМИТЫ =====
@@ -132,6 +184,7 @@ DAILY_LIMIT = 7
 user_limits = {}
 LAST_REQUEST = {}
 COOLDOWN_SECONDS = 20
+MAX_QUESTION_LEN = 1500
 
 # ===== РЕЖИМЫ И ПОСЛЕДНИЙ ТЕКСТ =====
 user_mode = {}
@@ -155,6 +208,9 @@ formulas_mode = {}
 
 # ===== PDF =====
 waiting_pdf = {}
+
+# ===== ВЫБОР КОЛ-ВА ВОПРОСОВ =====
+choosing_quiz_count = {}
 
 # ===== СТАТИСТИКА =====
 stats = {
@@ -355,7 +411,7 @@ async def ask_gemini(prompt: str, temperature: float = 0.3) -> str:
         return ""
 
 
-# ===== GEMINI VISION (решение теста / формулы) =====
+# ===== GEMINI VISION =====
 async def solve_test(image_bytes: bytes) -> str:
     b64 = base64.b64encode(image_bytes).decode()
 
@@ -539,6 +595,7 @@ def start_keyboard():
         ],
         [
             InlineKeyboardButton(text="📄 Загрузить PDF", callback_data="pdf_mode"),
+            InlineKeyboardButton(text="📚 История", callback_data="history_show"),
         ],
         [
             InlineKeyboardButton(text="📖 Как пользоваться", callback_data="howto"),
@@ -566,9 +623,10 @@ def mode_keyboard():
         ],
         [
             InlineKeyboardButton(text="📄 Загрузить PDF", callback_data="pdf_mode"),
+            InlineKeyboardButton(text="📚 История", callback_data="history_show"),
         ],
         [
-            InlineKeyboardButton(text="ℹ️ О боте", callback_data="about"),
+            InlineKeyboardButton(text="🔙 В меню", callback_data="start_menu"),
         ],
     ])
 
@@ -583,6 +641,24 @@ def summary_style_keyboard():
         ],
         [
             InlineKeyboardButton(text="🧮 Только формулы", callback_data="summary_formulas"),
+        ],
+        [
+            InlineKeyboardButton(text="🔙 В меню", callback_data="start_menu"),
+        ],
+    ])
+
+
+def quiz_count_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="3 вопроса", callback_data="quiz_count_3"),
+            InlineKeyboardButton(text="5 вопросов", callback_data="quiz_count_5"),
+        ],
+        [
+            InlineKeyboardButton(text="10 вопросов", callback_data="quiz_count_10"),
+        ],
+        [
+            InlineKeyboardButton(text="🔙 Отмена", callback_data="start_menu"),
         ],
     ])
 
@@ -676,6 +752,28 @@ def skip_text_keyboard():
     ])
 
 
+def history_keyboard(items: list):
+    rows = []
+    for item_id, text, kind, created_at in items:
+        short = text.strip().replace("\n", " ")[:40]
+        if len(text) > 40:
+            short += "…"
+        kind_icon = "📸" if kind == "ocr" else ("📝" if kind == "summary" else "📄")
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{kind_icon} {short}",
+                callback_data=f"hist_open_{item_id}",
+            )
+        ])
+    rows.append([
+        InlineKeyboardButton(text="🗑 Очистить историю", callback_data="hist_clear"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="🔙 В меню", callback_data="start_menu"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 # ===== ОТПРАВКА ТЕКСТА =====
 async def send_text_result(message: types.Message, text: str, prefix: str, with_summary_button: bool, parse_html: bool = False):
     if len(text) > 3500:
@@ -721,7 +819,8 @@ async def start(message: types.Message):
                 "🧠 Составлять тесты и решать их\n"
                 "🧮 Распознавать формулы в LaTeX (картинкой)\n"
                 "📄 Читать PDF (до 3 страниц)\n"
-                "💬 Отвечать на вопросы по конспекту\n\n"
+                "💬 Отвечать на вопросы по конспекту\n"
+                "📚 Хранить историю конспектов\n\n"
                 "━━━━━━━━━━━━━━━━\n"
                 "Выбери режим и пришли фото:"
             ),
@@ -744,6 +843,20 @@ async def cmd_mode(message: types.Message):
     await message.answer(
         "Выбери режим или действие:",
         reply_markup=mode_keyboard(),
+    )
+
+
+@dp.message(Command("history"))
+async def cmd_history(message: types.Message):
+    await typing(message.chat.id)
+    items = get_history(message.from_user.id, 5)
+    if not items:
+        await message.answer("📚 История пуста. Пришли фото конспекта — и я сохраню его.")
+        return
+    await message.answer(
+        "📚 <b>Последние конспекты:</b>\n\nВыбери, чтобы открыть:",
+        parse_mode="HTML",
+        reply_markup=history_keyboard(items),
     )
 
 
@@ -804,6 +917,65 @@ async def cmd_reviews(message: types.Message):
     await message.answer(text, parse_mode="HTML")
 
 
+# ===== СТАРТОВОЕ МЕНЮ (callback) =====
+@dp.callback_query(F.data == "start_menu")
+async def cb_start_menu(callback: types.CallbackQuery):
+    await callback.message.answer(
+        "Выбери режим или действие:",
+        reply_markup=start_keyboard(),
+    )
+    await callback.answer()
+
+
+# ===== ИСТОРИЯ =====
+@dp.callback_query(F.data == "history_show")
+async def cb_history_show(callback: types.CallbackQuery):
+    items = get_history(callback.from_user.id, 5)
+    if not items:
+        await callback.message.answer("📚 История пуста. Пришли фото конспекта — и я сохраню его.")
+        await callback.answer()
+        return
+    await callback.message.answer(
+        "📚 <b>Последние конспекты:</b>\n\nВыбери, чтобы открыть:",
+        parse_mode="HTML",
+        reply_markup=history_keyboard(items),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("hist_open_"))
+async def cb_history_open(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    try:
+        item_id = int(callback.data.split("_")[2])
+    except (ValueError, IndexError):
+        await callback.answer()
+        return
+
+    row = get_history_item(item_id, user_id)
+    if not row:
+        await callback.message.answer("Элемент истории не найден.")
+        await callback.answer()
+        return
+
+    _, text, kind, created_at = row
+    last_text[user_id] = text
+    last_result[user_id] = text
+
+    date_str = created_at[:16].replace("T", " ")
+    await callback.message.answer(
+        f"📚 <b>Конспект от {date_str}</b>\n\n{text[:3000]}" + ("..." if len(text) > 3000 else ""),
+        parse_mode="HTML",
+        reply_markup=after_result_keyboard(with_summary_button=(kind == "ocr")),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "hist_clear")
+async def cb_history_clear(callback: types.CallbackQuery):
+    delete_history(callback.from_user.id)
+    await callback.message.answer("🗑 История очищена.")
+    await callback.answer()
 # ===== ОТЗЫВЫ (callback) =====
 @dp.callback_query(F.data == "review_start")
 async def cb_review_start(callback: types.CallbackQuery):
@@ -944,9 +1116,12 @@ async def cb_howto(callback: types.CallbackQuery):
         "Новое:\n"
         "• 🧮 Формулы — фото с формулами → картинка\n"
         "• 📄 PDF — пришли PDF (до 3 страниц)\n"
-        "• Умный конспект — выбери стиль (коротко/подробно/формулы)\n\n"
+        "• 📚 История — последние конспекты\n"
+        "• Умный конспект — выбери стиль (коротко/подробно/формулы)\n"
+        "• Выбор количества вопросов в тесте\n\n"
         "Команды:\n"
         "• /mode — сменить режим\n"
+        "• /history — история конспектов\n"
         "• /start — главное меню\n"
         "• /review — оставить отзыв\n"
         "• /reviews — посмотреть отзывы\n\n"
@@ -964,6 +1139,7 @@ async def cb_help(callback: types.CallbackQuery):
         "• Буквы должны быть крупными\n\n"
         "Лимит: 7 фото в день.\n"
         "PDF: до 3 страниц на файл.\n"
+        "Вопрос по конспекту: до 1500 символов.\n"
         "Если бот пишет «лимит исчерпан» — попробуй завтра."
     )
     await callback.answer()
@@ -1069,7 +1245,13 @@ async def cb_summary_style(callback: types.CallbackQuery):
     try:
         summary = await summarize_text(text, style)
         await progress.delete()
+
+        if not summary:
+            await callback.message.answer("Не удалось сделать конспект. Попробуй ещё раз.")
+            return
+
         last_result[user_id] = summary
+        save_history(user_id, summary, f"summary_{style}")
 
         prefix = "📝 Краткий конспект:" if style != "formulas" else "🧮 Формулы:"
         await send_text_result(
@@ -1096,7 +1278,7 @@ async def cb_ask_question(callback: types.CallbackQuery):
 
     asking_question[user_id] = True
     await callback.message.answer(
-        "💬 Напиши свой вопрос по этому конспекту.\n"
+        "💬 Напиши свой вопрос по этому конспекту (до 1500 символов).\n"
         "Например: «Что такое X?» или «Объясни проще»."
     )
     await callback.answer()
@@ -1134,6 +1316,8 @@ async def cb_pdf_mode(callback: types.CallbackQuery):
         "Я распознаю текст и пришлю результат."
     )
     await callback.answer()
+
+
 # ===== ТЕСТ =====
 @dp.callback_query(F.data == "make_quiz")
 async def cb_make_quiz(callback: types.CallbackQuery):
@@ -1145,11 +1329,36 @@ async def cb_make_quiz(callback: types.CallbackQuery):
         await callback.answer()
         return
 
-    progress = await callback.message.answer("⏳ Составляю тест по конспекту...")
+    choosing_quiz_count[user_id] = True
+    await callback.message.answer(
+        "Сколько вопросов в тесте?",
+        reply_markup=quiz_count_keyboard(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("quiz_count_"))
+async def cb_quiz_count(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    try:
+        count = int(callback.data.split("_")[2])
+    except (ValueError, IndexError):
+        await callback.answer()
+        return
+
+    choosing_quiz_count.pop(user_id, None)
+    text = last_text.get(user_id)
+
+    if not text:
+        await callback.message.answer("Нет текста. Пришли фото конспекта.")
+        await callback.answer()
+        return
+
+    progress = await callback.message.answer(f"⏳ Составляю тест из {count} вопросов...")
     await callback.answer()
 
     try:
-        questions = await generate_quiz(text, num_questions=5)
+        questions = await generate_quiz(text, num_questions=count)
         await progress.delete()
         quiz_state[user_id] = {
             "questions": questions,
@@ -1171,20 +1380,12 @@ async def cb_remake_quiz(callback: types.CallbackQuery):
         await callback.answer()
         return
 
-    progress = await callback.message.answer("⏳ Создаю новый тест...")
+    choosing_quiz_count[user_id] = True
+    await callback.message.answer(
+        "Сколько вопросов в новом тесте?",
+        reply_markup=quiz_count_keyboard(),
+    )
     await callback.answer()
-
-    try:
-        questions = await generate_quiz(text, num_questions=5)
-        await progress.delete()
-        quiz_state[user_id] = {
-            "questions": questions,
-            "index": 0,
-            "correct": 0,
-        }
-        await send_question(callback.message, user_id)
-    except Exception as e:
-        await progress.edit_text(f"❌ Не удалось составить тест: {e}")
 
 
 @dp.callback_query(F.data == "stop_quiz")
@@ -1275,7 +1476,7 @@ async def cb_quiz_answer(callback: types.CallbackQuery):
 async def handle_photo(message: types.Message):
     user_id = message.from_user.id
 
-    # 1. Решение теста (Gemini Vision)
+    # 1. Решение теста
     if solving_test.get(user_id):
         solving_test.pop(user_id, None)
         await react_wait(message)
@@ -1289,6 +1490,10 @@ async def handle_photo(message: types.Message):
             answer = await solve_test(image_bytes)
             await progress.delete()
             await react_ok(message)
+
+            if not answer:
+                await message.answer("Не удалось решить тест. Попробуй фото чётче.")
+                return
 
             keyboard = InlineKeyboardMarkup(inline_keyboard=[
                 [
@@ -1316,7 +1521,7 @@ async def handle_photo(message: types.Message):
             await progress.edit_text(f"❌ Ошибка: {e}")
         return
 
-    # 2. Формулы (Gemini Vision → картинки)
+    # 2. Формулы
     if formulas_mode.get(user_id):
         formulas_mode.pop(user_id, None)
         await react_wait(message)
@@ -1411,12 +1616,19 @@ async def handle_photo(message: types.Message):
         last_text[user_id] = text
         last_result[user_id] = text
         add_stats(user_id)
+        save_history(user_id, text, "ocr")
 
         if mode == "summary":
             await progress.edit_text("📝 Делаю краткий конспект...")
             summary = await summarize_text(text, "detailed")
             await progress.delete()
+
+            if not summary:
+                await message.answer("Не удалось сделать конспект. Попробуй ещё раз.")
+                return
+
             last_result[user_id] = summary
+            save_history(user_id, summary, "summary_detailed")
             await send_text_result(
                 message,
                 summary,
@@ -1493,6 +1705,7 @@ async def handle_document(message: types.Message):
         last_text[user_id] = text
         last_result[user_id] = text
         add_stats(user_id)
+        save_history(user_id, text, "pdf")
 
         await progress.delete()
         await send_text_result(
@@ -1519,8 +1732,16 @@ async def handle_text(message: types.Message):
 
     if asking_question.get(user_id):
         question = message.text.strip() if message.text else ""
+
         if not question:
             await message.answer("Напиши вопрос текстом.")
+            return
+
+        if len(question) > MAX_QUESTION_LEN:
+            await message.answer(
+                f"❌ Вопрос слишком длинный ({len(question)} символов).\n"
+                f"Максимум — {MAX_QUESTION_LEN} символов. Сократи и попробуй снова."
+            )
             return
 
         context = last_text.get(user_id, "")
@@ -1537,12 +1758,17 @@ async def handle_text(message: types.Message):
             answer = await answer_question(context, question)
             await progress.delete()
 
+            if not answer:
+                await message.answer("Не удалось получить ответ. Попробуй ещё раз.")
+                return
+
             keyboard = InlineKeyboardMarkup(inline_keyboard=[
                 [
                     InlineKeyboardButton(text="💬 Задать ещё вопрос", callback_data="ask_question"),
                     InlineKeyboardButton(text="🧠 Составить тест", callback_data="make_quiz"),
                 ],
                 [
+                    InlineKeyboardButton(text="📋 Скопировать", callback_data="copy_text"),
                     InlineKeyboardButton(text="📸 Распознать ещё", callback_data="again"),
                 ],
             ])
