@@ -78,6 +78,15 @@ def save_review(user_id: int, rating: int, text: str):
     return review_id
 
 
+def has_review(user_id: int) -> bool:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM reviews WHERE user_id = ? LIMIT 1", (user_id,))
+    row = cur.fetchone()
+    conn.close()
+    return row is not None
+
+
 def approve_review(review_id: int):
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
@@ -892,6 +901,12 @@ async def cmd_stats(message: types.Message):
 
 @dp.message(Command("review"))
 async def cmd_review(message: types.Message):
+    if has_review(message.from_user.id):
+        await message.answer(
+            "Ты уже оставлял отзыв. Спасибо! 😊\n"
+            "Один пользователь — один отзыв."
+        )
+        return
     await message.answer(
         "⭐ Оцени бота от 1 до 5:",
         reply_markup=rating_keyboard(),
@@ -979,6 +994,13 @@ async def cb_history_clear(callback: types.CallbackQuery):
 # ===== ОТЗЫВЫ (callback) =====
 @dp.callback_query(F.data == "review_start")
 async def cb_review_start(callback: types.CallbackQuery):
+    if has_review(callback.from_user.id):
+        await callback.message.answer(
+            "Ты уже оставлял отзыв. Спасибо! 😊\n"
+            "Один пользователь — один отзыв."
+        )
+        await callback.answer()
+        return
     await callback.message.answer(
         "⭐ Оцени бота от 1 до 5:",
         reply_markup=rating_keyboard(),
@@ -1010,6 +1032,10 @@ async def cb_reviews_show(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("rate_"))
 async def cb_rate(callback: types.CallbackQuery):
     user_id = callback.from_user.id
+    if has_review(user_id):
+        await callback.answer("Ты уже оставлял отзыв.")
+        return
+
     try:
         rating = int(callback.data.split("_")[1])
     except (ValueError, IndexError):
@@ -1031,6 +1057,12 @@ async def cb_review_skip(callback: types.CallbackQuery):
     state = review_state.get(user_id)
     if not state:
         await callback.answer("Сессия отзыва истекла.")
+        return
+
+    if has_review(user_id):
+        review_state.pop(user_id, None)
+        await callback.message.answer("Ты уже оставлял отзыв. Спасибо!")
+        await callback.answer()
         return
 
     rating = state["rating"]
@@ -1123,7 +1155,7 @@ async def cb_howto(callback: types.CallbackQuery):
         "• /mode — сменить режим\n"
         "• /history — история конспектов\n"
         "• /start — главное меню\n"
-        "• /review — оставить отзыв\n"
+        "• /review — оставить отзыв (1 раз)\n"
         "• /reviews — посмотреть отзывы\n\n"
         "Лимит: 7 фото в день."
     )
@@ -1140,6 +1172,7 @@ async def cb_help(callback: types.CallbackQuery):
         "Лимит: 7 фото в день.\n"
         "PDF: до 3 страниц на файл.\n"
         "Вопрос по конспекту: до 1500 символов.\n"
+        "Отзыв: 1 раз на пользователя.\n"
         "Если бот пишет «лимит исчерпан» — попробуй завтра."
     )
     await callback.answer()
@@ -1150,7 +1183,7 @@ async def cb_about(callback: types.CallbackQuery):
     await callback.message.answer(
         "Бот для распознавания рукописных конспектов.\n"
         "Сделал первокурсник для студентов. Бесплатно.\n\n"
-        "Связь: @exchanggw"
+        "Связь: @elvazzo"
     )
     await callback.answer()
 
@@ -1790,6 +1823,11 @@ async def handle_text(message: types.Message):
 
     state = review_state.get(user_id)
     if state and state.get("waiting_text"):
+        if has_review(user_id):
+            review_state.pop(user_id, None)
+            await message.answer("Ты уже оставлял отзыв. Спасибо!")
+            return
+
         rating = state["rating"]
         text = message.text.strip() if message.text else ""
         review_state.pop(user_id, None)
