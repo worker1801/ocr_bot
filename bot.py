@@ -149,6 +149,12 @@ asking_question = {}
 # ===== РЕШЕНИЕ ТЕСТА =====
 solving_test = {}
 
+# ===== ФОРМУЛЫ =====
+formulas_mode = {}
+
+# ===== PDF =====
+waiting_pdf = {}
+
 # ===== СТАТИСТИКА =====
 stats = {
     "total_photos": 0,
@@ -261,6 +267,37 @@ async def recognize_handwriting(image_bytes: bytes) -> str:
     return parsed[0].get("ParsedText", "").strip()
 
 
+async def recognize_pdf(pdf_bytes: bytes) -> str:
+    """Распознавание PDF через OCR.space (до 3 страниц на бесплатном тарифе)."""
+    headers = {"apikey": OCR_SPACE_API_KEY}
+    form = aiohttp.FormData()
+    form.add_field("file", pdf_bytes, filename="document.pdf", content_type="application/pdf")
+    form.add_field("language", "rus")
+    form.add_field("OCREngine", "3")
+    form.add_field("scale", "true")
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(OCR_SPACE_URL, data=form, headers=headers) as resp:
+            if resp.status == 429:
+                await notify_admin("OCR.space PDF: лимит запросов исчерпан (429)")
+                raise Exception("Лимит OCR исчерпан, попробуй позже")
+            if resp.status != 200:
+                error_text = await resp.text()
+                await notify_admin(f"OCR.space PDF error {resp.status}: {error_text[:300]}")
+                raise Exception(f"OCR.space PDF error {resp.status}: {error_text}")
+            data = await resp.json()
+
+    if data.get("IsErroredOnProcessing"):
+        err = data.get("ErrorMessage")
+        await notify_admin(f"OCR.space PDF: {err}")
+        raise Exception(f"OCR.space PDF: {err}")
+
+    parsed = data.get("ParsedResults", [])
+    if not parsed:
+        return ""
+    return parsed[0].get("ParsedText", "").strip()
+
+
 # ===== GEMINI (текст) =====
 async def ask_gemini(prompt: str, temperature: float = 0.3) -> str:
     payload = {
@@ -288,7 +325,7 @@ async def ask_gemini(prompt: str, temperature: float = 0.3) -> str:
         return ""
 
 
-# ===== GEMINI VISION (решение теста) =====
+# ===== GEMINI VISION (решение теста / формулы) =====
 async def solve_test(image_bytes: bytes) -> str:
     b64 = base64.b64encode(image_bytes).decode()
 
@@ -338,18 +375,78 @@ async def solve_test(image_bytes: bytes) -> str:
         return ""
 
 
-async def summarize_text(text: str) -> str:
-    prompt = (
-        "Сделай красивый и понятный краткий конспект этого текста на русском языке.\n\n"
-        "Требования к оформлению:\n"
-        "— Используй ТОЛЬКО HTML-теги: <b>...</b> для заголовков и важных слов, <i>...</i> для пояснений.\n"
-        "— НЕ используй markdown: никаких #, ##, *, **, —, ```, дефисов в начале строк.\n"
-        "— Структура: сначала короткое вступление (1–2 предложения), потом 3–6 блоков с эмодзи-заголовками (📌, 💡, ⚡, 🧠, 📖, 🔑).\n"
-        "— В каждом блоке — 2–4 коротких пункта, каждый с новой строки.\n"
-        "— Пиши простым языком, без воды. Не добавляй ничего от себя.\n"
-        "— Текст не должен превышать 3000 символов.\n\n"
-        f"Текст:\n{text}"
-    )
+async def recognize_formulas(image_bytes: bytes) -> str:
+    """Распознавание формул через Gemini Vision (LaTeX)."""
+    b64 = base64.b64encode(image_bytes).decode()
+
+    payload = {
+        "contents": [{
+            "parts": [
+                {
+                    "text": (
+                        "На изображении — математические формулы, уравнения или выражения. "
+                        "Распознай их и запиши в формате LaTeX.\n"
+                        "Используй $...$ для строчных формул и $$...$$ для блочных.\n"
+                        "Если в изображении есть текст — сохрани его тоже.\n"
+                        "Ответь только распознанным содержимым, без пояснений."
+                    )
+                },
+                {
+                    "inline_data": {
+                        "mime_type": "image/jpeg",
+                        "data": b64,
+                    }
+                }
+            ]
+        }],
+        "generationConfig": {"temperature": 0.1},
+    }
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(
+            f"{GEMINI_URL}?key={GEMINI_API_KEY}", json=payload
+        ) as resp:
+            if resp.status == 429:
+                await notify_admin("Gemini Vision (формулы): лимит исчерпан (429)")
+                raise Exception("Лимит Gemini исчерпан, попробуй позже")
+            if resp.status != 200:
+                error_text = await resp.text()
+                await notify_admin(f"Gemini Vision (формулы) error {resp.status}: {error_text[:300]}")
+                raise Exception(f"Gemini error {resp.status}: {error_text}")
+            data = await resp.json()
+
+    try:
+        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except (KeyError, IndexError):
+        await notify_admin("Gemini Vision (формулы) вернул пустой ответ")
+        return ""
+
+
+async def summarize_text(text: str, style: str = "short") -> str:
+    if style == "short":
+        prompt = (
+            "Сделай короткий краткий конспект этого текста на русском языке (3-5 пунктов).\n"
+            "Используй ТОЛЬКО HTML-теги: <b>...</b> для заголовков.\n"
+            "НЕ используй markdown: никаких #, *, **.\n"
+            "Пиши тезисно, без воды.\n\n"
+            f"Текст:\n{text}"
+        )
+    elif style == "detailed":
+        prompt = (
+            "Сделай подробный и понятный конспект этого текста на русском языке.\n"
+            "Используй ТОЛЬКО HTML-теги: <b>...</b> для заголовков, <i>...</i> для пояснений.\n"
+            "НЕ используй markdown: никаких #, *, **.\n"
+            "Структура: вступление, 4-8 блоков с эмодзи-заголовками, вывод.\n"
+            "Пиши простым языком, без воды.\n\n"
+            f"Текст:\n{text}"
+        )
+    else:  # formulas
+        prompt = (
+            "Выдели из этого текста ВСЕ формулы, уравнения и математические выражения.\n"
+            "Запиши их в формате LaTeX: $...$ для строчных, $$...$$ для блочных.\n"
+            "Если формул нет — напиши «В тексте нет формул».\n\n"
+            f"Текст:\n{text}"
+        )
     return await ask_gemini(prompt, temperature=0.3)
 
 
@@ -404,6 +501,10 @@ def start_keyboard():
         ],
         [
             InlineKeyboardButton(text="🧠 Решить тест", callback_data="solve_test"),
+            InlineKeyboardButton(text="🧮 Формулы", callback_data="formulas_mode"),
+        ],
+        [
+            InlineKeyboardButton(text="📄 Загрузить PDF", callback_data="pdf_mode"),
         ],
         [
             InlineKeyboardButton(text="📖 Как пользоваться", callback_data="howto"),
@@ -427,9 +528,27 @@ def mode_keyboard():
         ],
         [
             InlineKeyboardButton(text="🧠 Решить тест", callback_data="solve_test"),
+            InlineKeyboardButton(text="🧮 Формулы", callback_data="formulas_mode"),
+        ],
+        [
+            InlineKeyboardButton(text="📄 Загрузить PDF", callback_data="pdf_mode"),
         ],
         [
             InlineKeyboardButton(text="ℹ️ О боте", callback_data="about"),
+        ],
+    ])
+
+
+def summary_style_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📌 Коротко (3-5 пунктов)", callback_data="summary_short"),
+        ],
+        [
+            InlineKeyboardButton(text="📖 Подробно", callback_data="summary_detailed"),
+        ],
+        [
+            InlineKeyboardButton(text="🧮 Только формулы", callback_data="summary_formulas"),
         ],
     ])
 
@@ -563,8 +682,10 @@ async def start(message: types.Message):
                 "👋 <b>Привет! Я Писарь.</b>\n\n"
                 "Я умею:\n"
                 "📸 Распознавать рукописный текст с фото\n"
-                "📝 Делать краткий конспект\n"
+                "📝 Делать краткий конспект (коротко / подробно / формулы)\n"
                 "🧠 Составлять тесты и решать их\n"
+                "🧮 Распознавать формулы в LaTeX\n"
+                "📄 Читать PDF (до 3 страниц)\n"
                 "💬 Отвечать на вопросы по конспекту\n\n"
                 "━━━━━━━━━━━━━━━━\n"
                 "Выбери режим и пришли фото:"
@@ -784,13 +905,15 @@ async def cb_howto(callback: types.CallbackQuery):
         "2. Сфоткай конспект\n"
         "3. Пришли фото\n"
         "4. Подожди 5–15 секунд\n\n"
+        "Новое:\n"
+        "• 🧮 Формулы — фото с формулами → LaTeX\n"
+        "• 📄 PDF — пришли PDF (до 3 страниц)\n"
+        "• Умный конспект — выбери стиль (коротко/подробно/формулы)\n\n"
         "Команды:\n"
         "• /mode — сменить режим\n"
         "• /start — главное меню\n"
         "• /review — оставить отзыв\n"
         "• /reviews — посмотреть отзывы\n\n"
-        "Под ответом есть кнопки: краткий конспект, тест, вопрос, скопировать, скачать .txt, поделиться.\n"
-        "Для решения теста: /mode → 🧠 Решить тест → пришли фото теста.\n"
         "Лимит: 7 фото в день."
     )
     await callback.answer()
@@ -804,6 +927,7 @@ async def cb_help(callback: types.CallbackQuery):
         "• Держи камеру ровно\n"
         "• Буквы должны быть крупными\n\n"
         "Лимит: 7 фото в день.\n"
+        "PDF: до 3 страниц на файл.\n"
         "Если бот пишет «лимит исчерпан» — попробуй завтра."
     )
     await callback.answer()
@@ -878,19 +1002,46 @@ async def cb_make_summary(callback: types.CallbackQuery):
         await callback.answer()
         return
 
-    progress = await callback.message.answer("⏳ Делаю краткий конспект...")
+    await callback.message.answer(
+        "Выбери стиль конспекта:",
+        reply_markup=summary_style_keyboard(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("summary_"))
+async def cb_summary_style(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    text = last_text.get(user_id)
+
+    if not text:
+        await callback.message.answer("Нет последнего текста. Пришли фото.")
+        await callback.answer()
+        return
+
+    style = callback.data.split("_")[1]  # short / detailed / formulas
+
+    if style == "short":
+        progress = await callback.message.answer("⏳ Делаю короткий конспект...")
+    elif style == "detailed":
+        progress = await callback.message.answer("⏳ Делаю подробный конспект...")
+    else:
+        progress = await callback.message.answer("⏳ Выделяю формулы...")
+
     await callback.answer()
 
     try:
-        summary = await summarize_text(text)
+        summary = await summarize_text(text, style)
         await progress.delete()
         last_result[user_id] = summary
+
+        prefix = "📝 Краткий конспект:" if style != "formulas" else "🧮 Формулы:"
         await send_text_result(
             callback.message,
             summary,
-            "📝 Краткий конспект:",
+            prefix,
             with_summary_button=False,
-            parse_html=True,
+            parse_html=(style != "formulas"),
         )
     except Exception as e:
         await progress.edit_text(f"❌ Ошибка: {e}")
@@ -922,6 +1073,29 @@ async def cb_solve_test(callback: types.CallbackQuery):
     solving_test[user_id] = True
     await callback.message.answer(
         "🧠 Пришли фото с тестом или вопросами — я решу."
+    )
+    await callback.answer()
+
+
+# ===== ФОРМУЛЫ =====
+@dp.callback_query(F.data == "formulas_mode")
+async def cb_formulas_mode(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    formulas_mode[user_id] = True
+    await callback.message.answer(
+        "🧮 Пришли фото с формулами — распознаю в LaTeX."
+    )
+    await callback.answer()
+
+
+# ===== PDF =====
+@dp.callback_query(F.data == "pdf_mode")
+async def cb_pdf_mode(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    waiting_pdf[user_id] = True
+    await callback.message.answer(
+        "📄 Пришли PDF-файл (до 3 страниц).\n"
+        "Я распознаю текст и пришлю результат."
     )
     await callback.answer()
 # ===== ТЕСТ =====
@@ -1065,7 +1239,7 @@ async def cb_quiz_answer(callback: types.CallbackQuery):
 async def handle_photo(message: types.Message):
     user_id = message.from_user.id
 
-    # 1. Решение теста через Gemini Vision (без OCR, без лимита)
+    # 1. Решение теста (Gemini Vision, без OCR)
     if solving_test.get(user_id):
         solving_test.pop(user_id, None)
         photo = message.photo[-1]
@@ -1103,7 +1277,35 @@ async def handle_photo(message: types.Message):
             await progress.edit_text(f"❌ Ошибка: {e}")
         return
 
-    # 2. Обычная логика OCR
+    # 2. Формулы (Gemini Vision, без OCR)
+    if formulas_mode.get(user_id):
+        formulas_mode.pop(user_id, None)
+        photo = message.photo[-1]
+        progress = await message.answer("🧮 Распознаю формулы...")
+
+        try:
+            file_bytes = await bot.download(photo)
+            image_bytes = compress_image(file_bytes.read())
+            formulas = await recognize_formulas(image_bytes)
+            await progress.delete()
+
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="🧮 Ещё формулы", callback_data="formulas_mode"),
+                    InlineKeyboardButton(text="📸 Распознать текст", callback_data="mode_ocr"),
+                ],
+            ])
+
+            await message.answer(
+                f"🧮 <b>Формулы (LaTeX):</b>\n\n<pre>{html.escape(formulas)}</pre>",
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+        except Exception as e:
+            await progress.edit_text(f"❌ Ошибка: {e}")
+        return
+
+    # 3. Обычная логика OCR
     ok, wait = check_cooldown(user_id)
     if not ok:
         await message.answer(f"⏳ Слишком часто. Подожди {wait} сек.")
@@ -1141,7 +1343,7 @@ async def handle_photo(message: types.Message):
 
         if mode == "summary":
             await progress.edit_text("📝 Делаю краткий конспект...")
-            summary = await summarize_text(text)
+            summary = await summarize_text(text, "detailed")
             await progress.delete()
             last_result[user_id] = summary
             await send_text_result(
@@ -1159,6 +1361,74 @@ async def handle_photo(message: types.Message):
                 "Распознанный текст:",
                 with_summary_button=True,
             )
+
+        increment_limit(user_id)
+
+    except Exception as e:
+        try:
+            await progress.edit_text(f"❌ Ошибка: {e}")
+        except Exception:
+            await message.answer(f"Ошибка: {e}")
+
+
+# ===== PDF =====
+@dp.message(F.document)
+async def handle_document(message: types.Message):
+    user_id = message.from_user.id
+    document = message.document
+
+    # Проверяем, что это PDF
+    if document.mime_type != "application/pdf":
+        await message.answer("Я понимаю только PDF-файлы 📄")
+        return
+
+    # Проверяем, ждём ли PDF
+    if not waiting_pdf.get(user_id):
+        await message.answer(
+            "Чтобы загрузить PDF, нажми /mode → 📄 Загрузить PDF."
+        )
+        return
+
+    waiting_pdf.pop(user_id, None)
+
+    ok, wait = check_cooldown(user_id)
+    if not ok:
+        await message.answer(f"⏳ Слишком часто. Подожди {wait} сек.")
+        return
+
+    allowed, remaining = check_limit(user_id)
+    if not allowed:
+        await message.answer(
+            "🚫 Ты исчерпал лимит на сегодня (7 фото).\n"
+            "Попробуй завтра — лимит обновится в полночь."
+        )
+        return
+
+    progress = await message.answer("📄 Скачиваю PDF...")
+
+    try:
+        file_bytes = await bot.download(document)
+        pdf_bytes = file_bytes.read()
+
+        await progress.edit_text("🔍 Распознаю PDF (до 3 страниц)...")
+
+        text = await recognize_pdf(pdf_bytes)
+
+        if not text:
+            await progress.edit_text("❌ Не удалось распознать PDF.")
+            return
+
+        last_text[user_id] = text
+        last_result[user_id] = text
+        add_stats(user_id)
+
+        await progress.delete()
+        await send_text_result(
+            message,
+            text,
+            "📄 Распознанный PDF:",
+            with_summary_button=True,
+        )
 
         increment_limit(user_id)
 
@@ -1233,7 +1503,7 @@ async def handle_text(message: types.Message):
 
     # 3. Всё остальное
     await message.answer(
-        "Я понимаю только фото 📸\n"
+        "Я понимаю только фото 📸 и PDF 📄\n"
         "Выбери режим через /mode или /start и пришли фото."
     )
 
