@@ -22,7 +22,7 @@ ADMIN_ID = 7388518036
 
 BANNER_URL = "AgACAgIAAxkBAAOPazAKkHCTiAqnG2q37gnMF3QrkU0AAowoaxtj_IBJiSRTCoXyXscBAAMCAAN5AAM9BA"
 
-BOT_LINK = "https://t.me/твой_бот"
+BOT_LINK = "https://t.me/notescribe_bot"
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -418,6 +418,21 @@ def start_keyboard():
     ])
 
 
+def mode_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📸 Распознать текст", callback_data="mode_ocr"),
+            InlineKeyboardButton(text="📝 Краткий конспект", callback_data="mode_summary"),
+        ],
+        [
+            InlineKeyboardButton(text="🧠 Решить тест", callback_data="solve_test"),
+        ],
+        [
+            InlineKeyboardButton(text="ℹ️ О боте", callback_data="about"),
+        ],
+    ])
+
+
 def after_result_keyboard(with_summary_button: bool):
     rows = []
     if with_summary_button:
@@ -440,6 +455,7 @@ def after_result_keyboard(with_summary_button: bool):
         InlineKeyboardButton(text="📸 Распознать ещё", callback_data="again"),
     ])
     rows.append([
+        InlineKeyboardButton(text="📖 Как пользоваться", callback_data="howto"),
         InlineKeyboardButton(text="❓ Помощь", callback_data="help"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -563,6 +579,14 @@ async def start(message: types.Message):
             parse_mode="HTML",
             reply_markup=start_keyboard(),
         )
+
+
+@dp.message(Command("mode"))
+async def cmd_mode(message: types.Message):
+    await message.answer(
+        "Выбери режим или действие:",
+        reply_markup=mode_keyboard(),
+    )
 
 
 @dp.message(Command("stats"))
@@ -759,8 +783,13 @@ async def cb_howto(callback: types.CallbackQuery):
         "2. Сфоткай конспект\n"
         "3. Пришли фото\n"
         "4. Подожди 5–15 секунд\n\n"
+        "Команды:\n"
+        "• /mode — сменить режим\n"
+        "• /start — главное меню\n"
+        "• /review — оставить отзыв\n"
+        "• /reviews — посмотреть отзывы\n\n"
         "Под ответом есть кнопки: краткий конспект, тест, вопрос, скопировать, скачать .txt, поделиться.\n"
-        "Для решения теста: /start → 🧠 Решить тест → пришли фото теста.\n"
+        "Для решения теста: /mode → 🧠 Решить тест → пришли фото теста.\n"
         "Лимит: 7 фото в день."
     )
     await callback.answer()
@@ -1034,7 +1063,7 @@ async def cb_quiz_answer(callback: types.CallbackQuery):
 async def handle_photo(message: types.Message):
     user_id = message.from_user.id
 
-    # 1. Если ждём фото теста для решения — идём в Gemini Vision (не тратим OCR)
+    # 1. Решение теста через Gemini Vision (без OCR, без лимита)
     if solving_test.get(user_id):
         solving_test.pop(user_id, None)
         photo = message.photo[-1]
@@ -1049,6 +1078,10 @@ async def handle_photo(message: types.Message):
             keyboard = InlineKeyboardMarkup(inline_keyboard=[
                 [
                     InlineKeyboardButton(text="🔁 Решить ещё", callback_data="solve_test"),
+                    InlineKeyboardButton(text="📸 Распознать текст", callback_data="mode_ocr"),
+                ],
+                [
+                    InlineKeyboardButton(text="📝 Краткий конспект", callback_data="mode_summary"),
                     InlineKeyboardButton(text="📸 Распознать ещё", callback_data="again"),
                 ],
             ])
@@ -1139,7 +1172,7 @@ async def handle_photo(message: types.Message):
 async def handle_text(message: types.Message):
     user_id = message.from_user.id
 
-    # 1. Если ждём вопрос по конспекту
+    # 1. Вопрос по конспекту
     if asking_question.get(user_id):
         question = message.text.strip() if message.text else ""
         if not question:
@@ -1184,7 +1217,7 @@ async def handle_text(message: types.Message):
             await progress.edit_text(f"❌ Ошибка: {e}")
         return
 
-    # 2. Если ждём текст отзыва
+    # 2. Текст отзыва
     state = review_state.get(user_id)
     if state and state.get("waiting_text"):
         rating = state["rating"]
@@ -1199,7 +1232,7 @@ async def handle_text(message: types.Message):
     # 3. Всё остальное
     await message.answer(
         "Я понимаю только фото 📸\n"
-        "Выбери режим через /start и пришли фото."
+        "Выбери режим через /mode или /start и пришли фото."
     )
 
 
