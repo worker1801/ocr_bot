@@ -1,6 +1,7 @@
 import os
 import io
 import json
+import base64
 import asyncio
 import sqlite3
 import aiohttp
@@ -144,6 +145,9 @@ review_state = {}
 # ===== ВОПРОСЫ ПО КОНСПЕКТУ =====
 asking_question = {}
 
+# ===== РЕШЕНИЕ ТЕСТА =====
+solving_test = {}
+
 # ===== СТАТИСТИКА =====
 stats = {
     "total_photos": 0,
@@ -256,7 +260,7 @@ async def recognize_handwriting(image_bytes: bytes) -> str:
     return parsed[0].get("ParsedText", "").strip()
 
 
-# ===== GEMINI =====
+# ===== GEMINI (текст) =====
 async def ask_gemini(prompt: str, temperature: float = 0.3) -> str:
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -280,6 +284,56 @@ async def ask_gemini(prompt: str, temperature: float = 0.3) -> str:
         return data["candidates"][0]["content"]["parts"][0]["text"].strip()
     except (KeyError, IndexError):
         await notify_admin("Gemini вернул пустой ответ")
+        return ""
+
+
+# ===== GEMINI VISION (решение теста) =====
+async def solve_test(image_bytes: bytes) -> str:
+    b64 = base64.b64encode(image_bytes).decode()
+
+    payload = {
+        "contents": [{
+            "parts": [
+                {
+                    "text": (
+                        "На изображении — тест или вопросы. Реши их.\n"
+                        "Ответь на русском языке в формате:\n"
+                        "1. <буква правильного ответа> — <краткое пояснение>\n"
+                        "2. <буква> — <пояснение>\n"
+                        "...\n\n"
+                        "Если в вопросе нужно вписать ответ текстом — напиши ответ.\n"
+                        "Если не видно условие — скажи об этом.\n"
+                        "Не используй markdown, только HTML-теги <b> для номеров вопросов."
+                    )
+                },
+                {
+                    "inline_data": {
+                        "mime_type": "image/jpeg",
+                        "data": b64,
+                    }
+                }
+            ]
+        }],
+        "generationConfig": {"temperature": 0.2},
+    }
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(
+            f"{GEMINI_URL}?key={GEMINI_API_KEY}", json=payload
+        ) as resp:
+            if resp.status == 429:
+                await notify_admin("Gemini Vision: лимит исчерпан (429)")
+                raise Exception("Лимит Gemini исчерпан, попробуй позже")
+            if resp.status != 200:
+                error_text = await resp.text()
+                await notify_admin(f"Gemini Vision error {resp.status}: {error_text[:300]}")
+                raise Exception(f"Gemini error {resp.status}: {error_text}")
+            data = await resp.json()
+
+    try:
+        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except (KeyError, IndexError):
+        await notify_admin("Gemini Vision вернул пустой ответ")
         return ""
 
 
@@ -346,6 +400,9 @@ def start_keyboard():
         [
             InlineKeyboardButton(text="📸 Распознать текст", callback_data="mode_ocr"),
             InlineKeyboardButton(text="📝 Краткий конспект", callback_data="mode_summary"),
+        ],
+        [
+            InlineKeyboardButton(text="🧠 Решить тест", callback_data="solve_test"),
         ],
         [
             InlineKeyboardButton(text="📖 Как пользоваться", callback_data="howto"),
@@ -490,7 +547,7 @@ async def start(message: types.Message):
                 "Я умею:\n"
                 "📸 Распознавать рукописный текст с фото\n"
                 "📝 Делать краткий конспект\n"
-                "🧠 Составлять тесты для самопроверки\n"
+                "🧠 Составлять тесты и решать их\n"
                 "💬 Отвечать на вопросы по конспекту\n\n"
                 "━━━━━━━━━━━━━━━━\n"
                 "Выбери режим и пришли фото:"
@@ -703,6 +760,7 @@ async def cb_howto(callback: types.CallbackQuery):
         "3. Пришли фото\n"
         "4. Подожди 5–15 секунд\n\n"
         "Под ответом есть кнопки: краткий конспект, тест, вопрос, скопировать, скачать .txt, поделиться.\n"
+        "Для решения теста: /start → 🧠 Решить тест → пришли фото теста.\n"
         "Лимит: 7 фото в день."
     )
     await callback.answer()
@@ -822,6 +880,17 @@ async def cb_ask_question(callback: types.CallbackQuery):
     await callback.message.answer(
         "💬 Напиши свой вопрос по этому конспекту.\n"
         "Например: «Что такое X?» или «Объясни проще»."
+    )
+    await callback.answer()
+
+
+# ===== РЕШЕНИЕ ТЕСТА =====
+@dp.callback_query(F.data == "solve_test")
+async def cb_solve_test(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    solving_test[user_id] = True
+    await callback.message.answer(
+        "🧠 Пришли фото с тестом или вопросами — я решу."
     )
     await callback.answer()
 # ===== ТЕСТ =====
@@ -965,6 +1034,41 @@ async def cb_quiz_answer(callback: types.CallbackQuery):
 async def handle_photo(message: types.Message):
     user_id = message.from_user.id
 
+    # 1. Если ждём фото теста для решения — идём в Gemini Vision (не тратим OCR)
+    if solving_test.get(user_id):
+        solving_test.pop(user_id, None)
+        photo = message.photo[-1]
+        progress = await message.answer("🧠 Решаю тест...")
+
+        try:
+            file_bytes = await bot.download(photo)
+            image_bytes = compress_image(file_bytes.read())
+            answer = await solve_test(image_bytes)
+            await progress.delete()
+
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="🔁 Решить ещё", callback_data="solve_test"),
+                    InlineKeyboardButton(text="📸 Распознать ещё", callback_data="again"),
+                ],
+            ])
+
+            try:
+                await message.answer(
+                    f"🧠 <b>Ответы:</b>\n\n{answer}",
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                )
+            except Exception:
+                await message.answer(
+                    f"🧠 Ответы:\n\n{answer}",
+                    reply_markup=keyboard,
+                )
+        except Exception as e:
+            await progress.edit_text(f"❌ Ошибка: {e}")
+        return
+
+    # 2. Обычная логика OCR
     ok, wait = check_cooldown(user_id)
     if not ok:
         await message.answer(f"⏳ Слишком часто. Подожди {wait} сек.")
