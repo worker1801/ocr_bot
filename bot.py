@@ -7,6 +7,7 @@ import sqlite3
 import html
 import aiohttp
 from datetime import date, datetime
+from urllib.parse import quote
 from PIL import Image
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, types, F
@@ -268,7 +269,6 @@ async def recognize_handwriting(image_bytes: bytes) -> str:
 
 
 async def recognize_pdf(pdf_bytes: bytes) -> str:
-    """Распознавание PDF через OCR.space (до 3 страниц на бесплатном тарифе)."""
     headers = {"apikey": OCR_SPACE_API_KEY}
     form = aiohttp.FormData()
     form.add_field("file", pdf_bytes, filename="document.pdf", content_type="application/pdf")
@@ -376,7 +376,6 @@ async def solve_test(image_bytes: bytes) -> str:
 
 
 async def recognize_formulas(image_bytes: bytes) -> str:
-    """Распознавание формул через Gemini Vision (LaTeX)."""
     b64 = base64.b64encode(image_bytes).decode()
 
     payload = {
@@ -386,9 +385,9 @@ async def recognize_formulas(image_bytes: bytes) -> str:
                     "text": (
                         "На изображении — математические формулы, уравнения или выражения. "
                         "Распознай их и запиши в формате LaTeX.\n"
-                        "Используй $...$ для строчных формул и $$...$$ для блочных.\n"
-                        "Если в изображении есть текст — сохрани его тоже.\n"
-                        "Ответь только распознанным содержимым, без пояснений."
+                        "Каждую отдельную формулу или систему оборачивай в $$...$$\n"
+                        "Не пиши пояснений, только формулы в $$...$$.\n"
+                        "Если есть текст — сохрани его тоже, но формулы обязательно в $$...$$."
                     )
                 },
                 {
@@ -420,6 +419,13 @@ async def recognize_formulas(image_bytes: bytes) -> str:
     except (KeyError, IndexError):
         await notify_admin("Gemini Vision (формулы) вернул пустой ответ")
         return ""
+
+
+# ===== РЕНДЕР ФОРМУЛ В КАРТИНКУ =====
+def latex_to_image_url(latex: str) -> str:
+    """Формирует URL для рендера LaTeX в PNG через CodeCogs."""
+    encoded = quote(latex.strip(), safe="")
+    return f"https://latex.codecogs.com/png.latex?{encoded}"
 
 
 async def summarize_text(text: str, style: str = "short") -> str:
@@ -684,7 +690,7 @@ async def start(message: types.Message):
                 "📸 Распознавать рукописный текст с фото\n"
                 "📝 Делать краткий конспект (коротко / подробно / формулы)\n"
                 "🧠 Составлять тесты и решать их\n"
-                "🧮 Распознавать формулы в LaTeX\n"
+                "🧮 Распознавать формулы в LaTeX (картинкой)\n"
                 "📄 Читать PDF (до 3 страниц)\n"
                 "💬 Отвечать на вопросы по конспекту\n\n"
                 "━━━━━━━━━━━━━━━━\n"
@@ -906,7 +912,7 @@ async def cb_howto(callback: types.CallbackQuery):
         "3. Пришли фото\n"
         "4. Подожди 5–15 секунд\n\n"
         "Новое:\n"
-        "• 🧮 Формулы — фото с формулами → LaTeX\n"
+        "• 🧮 Формулы — фото с формулами → картинка\n"
         "• 📄 PDF — пришли PDF (до 3 страниц)\n"
         "• Умный конспект — выбери стиль (коротко/подробно/формулы)\n\n"
         "Команды:\n"
@@ -1019,7 +1025,7 @@ async def cb_summary_style(callback: types.CallbackQuery):
         await callback.answer()
         return
 
-    style = callback.data.split("_")[1]  # short / detailed / formulas
+    style = callback.data.split("_")[1]
 
     if style == "short":
         progress = await callback.message.answer("⏳ Делаю короткий конспект...")
@@ -1083,7 +1089,7 @@ async def cb_formulas_mode(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     formulas_mode[user_id] = True
     await callback.message.answer(
-        "🧮 Пришли фото с формулами — распознаю в LaTeX."
+        "🧮 Пришли фото с формулами — распознаю и пришлю картинкой."
     )
     await callback.answer()
 
@@ -1277,7 +1283,7 @@ async def handle_photo(message: types.Message):
             await progress.edit_text(f"❌ Ошибка: {e}")
         return
 
-    # 2. Формулы (Gemini Vision, без OCR)
+    # 2. Формулы (Gemini Vision → картинки через CodeCogs)
     if formulas_mode.get(user_id):
         formulas_mode.pop(user_id, None)
         photo = message.photo[-1]
@@ -1296,11 +1302,39 @@ async def handle_photo(message: types.Message):
                 ],
             ])
 
-            await message.answer(
-                f"🧮 <b>Формулы (LaTeX):</b>\n\n<pre>{html.escape(formulas)}</pre>",
-                parse_mode="HTML",
-                reply_markup=keyboard,
-            )
+            # Извлекаем формулы в $$...$$ и рендерим каждую картинкой
+            parts = formulas.split("$$")
+            latex_list = []
+            for i in range(1, len(parts), 2):
+                latex = parts[i].strip()
+                if latex:
+                    latex_list.append(latex)
+
+            images_sent = 0
+            if latex_list:
+                for idx, latex in enumerate(latex_list[:10]):
+                    url = latex_to_image_url(latex)
+                    try:
+                        await message.answer_photo(
+                            photo=url,
+                            caption=f"🧮 Формула {idx + 1}" if len(latex_list) > 1 else None,
+                        )
+                        images_sent += 1
+                    except Exception:
+                        pass
+
+            if images_sent > 0:
+                await message.answer(
+                    f"🧮 Готово! Отправил {images_sent} формул.",
+                    reply_markup=keyboard,
+                )
+            else:
+                # Fallback — отправляем текстом
+                await message.answer(
+                    f"🧮 <b>Формулы (LaTeX):</b>\n\n<pre>{html.escape(formulas)}</pre>",
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                )
         except Exception as e:
             await progress.edit_text(f"❌ Ошибка: {e}")
         return
@@ -1377,12 +1411,10 @@ async def handle_document(message: types.Message):
     user_id = message.from_user.id
     document = message.document
 
-    # Проверяем, что это PDF
     if document.mime_type != "application/pdf":
         await message.answer("Я понимаю только PDF-файлы 📄")
         return
 
-    # Проверяем, ждём ли PDF
     if not waiting_pdf.get(user_id):
         await message.answer(
             "Чтобы загрузить PDF, нажми /mode → 📄 Загрузить PDF."
@@ -1444,7 +1476,6 @@ async def handle_document(message: types.Message):
 async def handle_text(message: types.Message):
     user_id = message.from_user.id
 
-    # 1. Вопрос по конспекту
     if asking_question.get(user_id):
         question = message.text.strip() if message.text else ""
         if not question:
@@ -1489,7 +1520,6 @@ async def handle_text(message: types.Message):
             await progress.edit_text(f"❌ Ошибка: {e}")
         return
 
-    # 2. Текст отзыва
     state = review_state.get(user_id)
     if state and state.get("waiting_text"):
         rating = state["rating"]
@@ -1501,7 +1531,6 @@ async def handle_text(message: types.Message):
         await send_review_to_admin(review_id, user_id, rating, text)
         return
 
-    # 3. Всё остальное
     await message.answer(
         "Я понимаю только фото 📸 и PDF 📄\n"
         "Выбери режим через /mode или /start и пришли фото."
